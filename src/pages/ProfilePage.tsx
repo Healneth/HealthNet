@@ -49,10 +49,9 @@ export default function ProfilePage() {
     return getSystemUsers().filter(u => u.role === 'nurse' && u.isActive)
   }, [])
 
-  // Modales de Confirmación para Archivar y Eliminar
+  // Modal de Confirmación para Archivar (Baja Asistencial)
   const [archiveModalTarget, setArchiveModalTarget] = useState<DeviceState | null>(null)
   const [archiveReason, setArchiveReason] = useState('Baja asistencial / Archivo por administración')
-  const [deleteModalTarget, setDeleteModalTarget] = useState<DeviceState | null>(null)
 
   const handleConfirmArchive = async () => {
     if (!archiveModalTarget) return
@@ -70,16 +69,6 @@ export default function ProfilePage() {
       await unarchivePatient(deviceId)
     } catch (err: any) {
       alert(err.message || 'Error al reactivar paciente')
-    }
-  }
-
-  const handleConfirmDelete = async () => {
-    if (!deleteModalTarget) return
-    try {
-      await removeDevice(deleteModalTarget.deviceId)
-      setDeleteModalTarget(null)
-    } catch (err: any) {
-      alert(err.message || 'Error al eliminar paciente')
     }
   }
 
@@ -1207,9 +1196,9 @@ export default function ProfilePage() {
                       </label>
                       <input
                         type="text"
-                        required
                         disabled={!canEditWeightHeight}
                         readOnly={!canEditWeightHeight}
+                        placeholder={canEditWeightHeight ? "Ej. 70 kg" : "Pendiente de registro clínico"}
                         value={profileForm.weight}
                         onChange={e => setProfileForm({ ...profileForm, weight: e.target.value })}
                         className={`w-full border rounded-xl px-4 py-2.5 text-xs font-bold transition-all ${
@@ -1227,9 +1216,9 @@ export default function ProfilePage() {
                       </label>
                       <input
                         type="text"
-                        required
                         disabled={!canEditWeightHeight}
                         readOnly={!canEditWeightHeight}
+                        placeholder={canEditWeightHeight ? "Ej. 1.65 m" : "Pendiente de registro clínico"}
                         value={profileForm.height}
                         onChange={e => setProfileForm({ ...profileForm, height: e.target.value })}
                         className={`w-full border rounded-xl px-4 py-2.5 text-xs font-bold transition-all ${
@@ -1981,62 +1970,6 @@ export default function ProfilePage() {
               >
                 <Archive size={14} />
                 <span>Archivar y Liberar Brazalete</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ──────────────────────────────────────────────────────── */}
-      {/* MODAL: CONFIRMACIÓN PARA ELIMINAR PACIENTE (ADMIN)       */}
-      {/* ──────────────────────────────────────────────────────── */}
-      {deleteModalTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full border border-slate-200 dark:border-slate-800 p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="flex items-center gap-3.5 mb-4">
-              <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400 flex items-center justify-center font-black">
-                <Trash2 size={22} />
-              </div>
-              <div>
-                <h3 className="text-base font-black text-slate-800 dark:text-white leading-tight">
-                  ¿Eliminar paciente definitivamente?
-                </h3>
-                <p className="text-xs text-red-600 dark:text-red-400 font-bold mt-0.5">
-                  Esta acción es irreversible
-                </p>
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 mb-4 space-y-1.5 text-xs">
-              <div className="flex justify-between">
-                <span className="text-slate-400 font-bold">Paciente:</span>
-                <span className="font-bold text-slate-800 dark:text-white">{deleteModalTarget.patientName}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 font-bold">Brazalete IoT:</span>
-                <span className="font-mono font-bold text-slate-700 dark:text-slate-300">{deleteModalTarget.deviceId}</span>
-              </div>
-            </div>
-
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-6">
-              Se eliminará de forma permanente el registro del paciente y su historial de mediciones. El brazalete quedará completamente desvinculado del sistema.
-            </p>
-
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setDeleteModalTarget(null)}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDelete}
-                className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-all shadow-md shadow-red-900/10 flex items-center gap-1.5 cursor-pointer active:scale-95"
-              >
-                <Trash2 size={14} />
-                <span>Eliminar Definitivamente</span>
               </button>
             </div>
           </div>

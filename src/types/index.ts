@@ -473,11 +473,14 @@ export type PatientGender = 'Hombre' | 'Mujer'
 
 export interface UserProfile {
   id?: string
+  patientId?: string
   name: string
   age: string
   gender: PatientGender | string
   weight: string
   height: string
+  weight_kg?: number | null
+  height_cm?: number | null
   phone: string
   // Contacto de emergencia: campos separados obligatorios
   emergencyContactName: string

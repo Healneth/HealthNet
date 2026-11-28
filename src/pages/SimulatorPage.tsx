@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Navigate } from 'react-router-dom'
 import {
-  PlusCircle, Play, Square, Zap, Trash2,
+  PlusCircle, Play, Square, Zap,
   Cpu, RefreshCw, AlertTriangle, ChevronDown, ChevronUp, Radio,
 } from 'lucide-react'
 import { simulatorService } from '../services/simulator'
@@ -37,9 +37,7 @@ export default function SimulatorPage() {
     return <Navigate to="/dashboard" replace />
   }
 
-  const canDelete = user?.role === 'admin'
   const storeDevices = useDeviceStore(s => Object.values(s.devices))
-  const removeDevice = useDeviceStore(s => s.removeDevice)
 
   const [rows, setRows]               = useState<DeviceRow[]>([])
   const [newName, setNewName]         = useState('')
@@ -127,12 +125,6 @@ export default function SimulatorPage() {
     setRows(prev => prev.map(r =>
       r.config.deviceId === deviceId ? { ...r, running: !running } : r
     ))
-  }
-
-  const deleteDevice = (deviceId: string) => {
-    simulatorService.removeDevice(deviceId)
-    removeDevice(deviceId)
-    syncRows()
   }
 
   const triggerFall = (deviceId: string) => {
@@ -369,17 +361,6 @@ export default function SimulatorPage() {
                   >
                     {isRunning ? <><Square size={12} /> Detener</> : <><Play size={12} /> Iniciar</>}
                   </button>
-
-                  {/* Delete (solo Administrador) */}
-                  {canDelete && (
-                    <button
-                      onClick={() => deleteDevice(config.deviceId)}
-                      className="p-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-hn-400 dark:text-slate-500 hover:text-red-500 dark:hover:text-red-400 transition-colors cursor-pointer"
-                      title="Eliminar dispositivo y paciente"
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  )}
                 </div>
               </div>
             )

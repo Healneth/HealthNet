@@ -13,6 +13,27 @@ export function getAuditLogs(): AuditLogEntry[] {
   return []
 }
 
+export async function fetchAuditLogsFromApi(limit = 100): Promise<AuditLogEntry[]> {
+  if (isApiConfigured()) {
+    try {
+      const res = await fetch(`${AWS_CONFIG.apiEndpoint}/audit-logs?limit=${limit}`, {
+        headers: {
+          'X-User-Role': 'admin',
+          'X-User-Id': 'admin',
+        }
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (Array.isArray(data)) return data
+        if (data && Array.isArray(data.items)) return data.items
+      }
+    } catch (e) {
+      console.warn('[AuditLogger] Fallback a logs locales:', e)
+    }
+  }
+  return getAuditLogs()
+}
+
 export async function logAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): Promise<AuditLogEntry> {
   const fullEntry: AuditLogEntry = {
     ...entry,

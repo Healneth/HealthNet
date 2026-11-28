@@ -125,15 +125,15 @@ export default function Navbar() {
               <div className="absolute right-0 mt-2 w-80 bg-white rounded-2xl border border-hn-200 shadow-xl z-50 overflow-hidden animate-in fade-in slide-in-from-top-2 duration-150">
                 <div className="px-4 py-3 border-b border-hn-100 flex items-center justify-between bg-hn-50">
                   <h3 className="text-xs font-extrabold text-hn-800">Alertas Activas</h3>
-                  {unreadAlertsCount > 0 && user?.role === 'nurse' && (
+                  {unreadAlertsCount > 0 && (
                     <button
                       onClick={() => {
-                        clearAlerts()
+                        navigate('/alerts')
                         setDropdownOpen(false)
                       }}
-                      className="text-[10px] text-hn-500 hover:text-red-500 font-bold transition-colors"
+                      className="text-[10px] text-hn-500 hover:text-hn-700 font-bold transition-colors cursor-pointer"
                     >
-                      Limpiar todas
+                      Atender alertas →
                     </button>
                   )}
                 </div>

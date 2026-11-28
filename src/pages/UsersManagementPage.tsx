@@ -6,6 +6,7 @@ import {
   Save, X, Phone, Mail, User as UserIcon, Lock,
   Building2, Bed, MapPin, UserCheck, UserX, Layers, ArrowRightLeft,
   Activity, Calendar, Clock, Sun, Sunset, Moon, ChevronLeft, ChevronRight,
+  ChevronDown, ChevronUp,
   SlidersHorizontal, RotateCcw, AlertTriangle, Info, CalendarDays, History as HistoryIcon,
   Filter, Check, Sparkles, UserMinus, Plus, CheckSquare, Square,
   AlertCircle, Eye, ArrowRight, KeyRound
@@ -83,6 +84,9 @@ export default function UsersManagementPage() {
     return 'all'
   })
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'suspended'>('all')
+
+  // Control de sección desplegable para consultar permisos por rol RBAC (contraída por defecto)
+  const [showRolePermissions, setShowRolePermissions] = useState(false)
 
   useEffect(() => {
     if (roleParam && ['admin', 'doctor', 'nurse'].includes(roleParam)) {
@@ -764,8 +768,9 @@ export default function UsersManagementPage() {
         return
       }
 
+      const generatedUuid = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'a0000000-0000-0000-0000-' + Math.random().toString(16).substring(2, 14).padEnd(12, '0')
       const newUser: SystemUser = {
-        id: `usr-${Date.now()}`,
+        id: generatedUuid,
         email: email.trim().toLowerCase(),
         fullName: fullName.trim(),
         role,
@@ -787,6 +792,11 @@ export default function UsersManagementPage() {
         role: newUser.role,
         defaultShift: newUser.defaultShift,
       }).then(res => {
+        if (res.user?.id) {
+          newUser.id = res.user.id
+          setUsers(currentUsers => currentUsers.map(u => u.email === newUser.email ? { ...u, id: res.user.id } : u))
+          saveSystemUsers(getSystemUsers())
+        }
         if (res.message) {
           setSuccessMsg(res.message)
         }
@@ -1158,172 +1168,207 @@ export default function UsersManagementPage() {
       {/* ────────────────────────────────────────────── */}
       {activeTab === 'users' && isAdmin && (
         <div className="space-y-6">
-          {/* Resumen de Políticas de Roles RBAC */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-stretch">
-            {/* 1. Rol: Administrador */}
-            <div className="bg-white dark:bg-slate-900 border border-purple-200/80 dark:border-purple-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-purple-300 dark:hover:border-purple-700">
-              <div>
-                <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-purple-100 dark:border-purple-900/30">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 flex items-center justify-center font-bold">
-                      <Shield size={17} />
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
-                        Administrador
-                      </h4>
-                      <p className="text-[10px] text-purple-600 dark:text-purple-400 font-bold">
-                        Control Total Institucional
-                      </p>
-                    </div>
-                  </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/40">
-                    Nivel 1
-                  </span>
+          {/* Sección Desplegable: Resumen de Políticas y Permisos por Rol RBAC */}
+          <div className="space-y-4">
+            <button
+              type="button"
+              onClick={() => setShowRolePermissions(prev => !prev)}
+              className="w-full flex items-center justify-between p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-hn-500/30 shadow-xs transition-all cursor-pointer group text-left"
+            >
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 flex items-center justify-center font-bold shrink-0 group-hover:scale-105 transition-transform border border-purple-200 dark:border-purple-800/40">
+                  <Shield size={20} />
                 </div>
-
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
-                  Responsable de la gestión del sistema, gobierno de identidades y administración operativa de recursos.
-                </p>
-
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
-                    Atribuciones del Permiso:
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                      Consultar permisos por rol
+                    </span>
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/50">
+                      3 Roles RBAC
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
+                    Atribuciones institucionales, niveles de acceso y responsabilidades de Administrador, Doctor y Enfermero
                   </p>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
-                    <span>Alta, edición y suspensión de credenciales RBAC.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
-                    <span>Programación y rotación semanal de turnos.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
-                    <span>Asignación territorial de pacientes por enfermero y turno.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
-                    <span>Registro, archivo y asignación de brazaletes IoT.</span>
-                  </div>
                 </div>
               </div>
-
-              <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
-                <span className="font-semibold">Acceso al Módulo:</span>
-                <span className="font-mono font-bold text-purple-700 dark:text-purple-300">Personal · Turnos · Asignaciones</span>
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400 group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors">
+                <span>{showRolePermissions ? 'Contraer' : 'Desplegar'}</span>
+                {showRolePermissions ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
               </div>
-            </div>
+            </button>
 
-            {/* 2. Rol: Médico Especialista (Doctor) */}
-            <div className="bg-white dark:bg-slate-900 border border-sky-200/80 dark:border-sky-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-sky-300 dark:hover:border-sky-700">
-              <div>
-                <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-sky-100 dark:border-sky-900/30">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 flex items-center justify-center font-bold">
-                      <Stethoscope size={17} />
-                    </div>
+            {showRolePermissions && (
+              <div className="animate-in fade-in slide-in-from-top-3 duration-200">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-stretch">
+                  {/* 1. Rol: Administrador */}
+                  <div className="bg-white dark:bg-slate-900 border border-purple-200/80 dark:border-purple-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-purple-300 dark:hover:border-purple-700">
                     <div>
-                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
-                        Médico Especialista
-                      </h4>
-                      <p className="text-[10px] text-sky-600 dark:text-sky-400 font-bold">
-                        Gestión Clínica y Umbrales
+                      <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-purple-100 dark:border-purple-900/30">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 flex items-center justify-center font-bold">
+                            <Shield size={17} />
+                          </div>
+                          <div>
+                            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                              Administrador
+                            </h4>
+                            <p className="text-[10px] text-purple-600 dark:text-purple-400 font-bold">
+                              Control Total Institucional
+                            </p>
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/40">
+                          Nivel 1
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
+                        Responsable de la gestión del sistema, gobierno de identidades y administración operativa de recursos.
                       </p>
+
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
+                          Atribuciones del Permiso:
+                        </p>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
+                          <span>Alta, edición y suspensión de credenciales RBAC.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
+                          <span>Programación y rotación semanal de turnos.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
+                          <span>Asignación territorial de pacientes por enfermero y turno.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-purple-600 dark:text-purple-400 flex-shrink-0 mt-0.5" />
+                          <span>Registro, archivo y asignación de brazaletes IoT.</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="font-semibold">Acceso al Módulo:</span>
+                      <span className="font-mono font-bold text-purple-700 dark:text-purple-300">Personal · Turnos · Asignaciones</span>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-sky-50 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/40">
-                    Nivel 2
-                  </span>
-                </div>
 
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
-                  Responsable del diagnóstico clínico, límites de alerta y supervisión asistencial de los pacientes.
-                </p>
-
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
-                    Atribuciones del Permiso:
-                  </p>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
-                    <span>Calibración de umbrales clínicos de alerta (BPM y °C).</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
-                    <span>Edición de expediente clínico y notas de diagnóstico.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
-                    <span>Atención y resolución médica de alertas críticas.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
-                    <span>Consulta de enfermeros asignados a sus pacientes.</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
-                <span className="font-semibold">Acceso al Módulo:</span>
-                <span className="font-mono font-bold text-sky-700 dark:text-sky-300">Enfermeros Responsables</span>
-              </div>
-            </div>
-
-            {/* 3. Rol: Enfermero */}
-            <div className="bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-emerald-300 dark:hover:border-emerald-700">
-              <div>
-                <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-emerald-100 dark:border-emerald-900/30">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center font-bold">
-                      <HeartHandshake size={17} />
-                    </div>
+                  {/* 2. Rol: Médico Especialista (Doctor) */}
+                  <div className="bg-white dark:bg-slate-900 border border-sky-200/80 dark:border-sky-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-sky-300 dark:hover:border-sky-700">
                     <div>
-                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
-                        Enfermero Operativo
-                      </h4>
-                      <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
-                        Atención en Piso y Cuidados
+                      <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-sky-100 dark:border-sky-900/30">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 flex items-center justify-center font-bold">
+                            <Stethoscope size={17} />
+                          </div>
+                          <div>
+                            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                              Médico Especialista
+                            </h4>
+                            <p className="text-[10px] text-sky-600 dark:text-sky-400 font-bold">
+                              Gestión Clínica y Umbrales
+                            </p>
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-sky-50 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/40">
+                          Nivel 2
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
+                        Responsable del diagnóstico clínico, límites de alerta y supervisión asistencial de los pacientes.
                       </p>
+
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
+                          Atribuciones del Permiso:
+                        </p>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
+                          <span>Calibración de umbrales clínicos de alerta (BPM y °C).</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
+                          <span>Edición de expediente clínico y notas de diagnóstico.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
+                          <span>Atención y resolución médica de alertas críticas.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
+                          <span>Consulta de enfermeros asignados a sus pacientes.</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="font-semibold">Acceso al Módulo:</span>
+                      <span className="font-mono font-bold text-sky-700 dark:text-sky-300">Enfermeros Responsables</span>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/40">
-                    Nivel 3
-                  </span>
-                </div>
 
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
-                  Responsable del monitoreo de signos vitales, respuesta rápida a alertas y registro de somatometría.
-                </p>
+                  {/* 3. Rol: Enfermero */}
+                  <div className="bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/60 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all hover:border-emerald-300 dark:hover:border-emerald-700">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-emerald-100 dark:border-emerald-900/30">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center font-bold">
+                            <HeartHandshake size={17} />
+                          </div>
+                          <div>
+                            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                              Enfermero Operativo
+                            </h4>
+                            <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
+                              Atención en Piso y Cuidados
+                            </p>
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/40">
+                          Nivel 3
+                        </span>
+                      </div>
 
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
-                    Atribuciones del Permiso:
-                  </p>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
-                    <span>Monitoreo continuo de pacientes y brazaletes IoT.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
-                    <span>Atención y acuse inmediato de alertas y caídas.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
-                    <span>Actualización autorizada de peso y estatura.</span>
-                  </div>
-                  <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
-                    <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
-                    <span>Consulta de su turno laboral y pacientes asignados.</span>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
+                        Responsable del monitoreo de signos vitales, respuesta rápida a alertas y registro de somatometría.
+                      </p>
+
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">
+                          Atribuciones del Permiso:
+                        </p>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
+                          <span>Monitoreo continuo de pacientes y brazaletes IoT.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
+                          <span>Atención y acuse inmediato de alertas y caídas.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
+                          <span>Actualización autorizada de peso y estatura.</span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                          <CheckCircle2 size={13} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
+                          <span>Consulta de su turno laboral y pacientes asignados.</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="font-semibold">Acceso al Módulo:</span>
+                      <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">Mi Turno · Mis Pacientes</span>
+                    </div>
                   </div>
                 </div>
               </div>
-
-              <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
-                <span className="font-semibold">Acceso al Módulo:</span>
-                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">Mi Turno · Mis Pacientes</span>
-              </div>
-            </div>
+            )}
           </div>
 
           {/* Filtros y Buscador */}

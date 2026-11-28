@@ -6,8 +6,9 @@ import {
   Clock, TrendingUp, TrendingDown, Minus, Calendar, ChevronRight, X,
   ShieldAlert, Layers, Bed, BarChart3, PieChart as PieChartIcon,
   CheckCircle, Info, RefreshCw, SlidersHorizontal, AlertCircle, ArrowUpRight,
-  Search, ChevronDown, Filter, UserCheck, Sparkles, Eye
+  Search, ChevronDown, ChevronUp, Filter, UserCheck, Sparkles, Eye
 } from 'lucide-react'
+import { PhysiologicalStatsChart } from '../components/PhysiologicalStatsChart'
 import { useDeviceStore, isNurseAuthorizedForTicket } from '../store/deviceStore'
 import { useAuth } from '../hooks/useAuth'
 import { getSystemUsers } from '../services/auth'
@@ -699,6 +700,10 @@ export default function DashboardPage() {
 
   // Modal de desglose de KPI
   const [selectedKpiId, setSelectedKpiId] = useState<string | null>(null)
+
+  // Control de secciones desplegables para reducir saturación en la primera vista
+  const [showAdminAdditionalIndicators, setShowAdminAdditionalIndicators] = useState(false)
+  const [showClinicalAdditionalIndicators, setShowClinicalAdditionalIndicators] = useState(false)
 
   const [isExportingPdf, setIsExportingPdf] = useState(false)
   const reportRef = useRef<HTMLDivElement>(null)
@@ -1724,290 +1729,271 @@ export default function DashboardPage() {
       </div>
 
       {/* ─────────────────────────────────────────────────────────
-          INDICADORES INFORMATIVOS CON REDIRECCIÓN Y FILTRADO AUTOMÁTICO
+          INDICADORES PRINCIPALES DE PRIMERA VISTA
       ───────────────────────────────────────────────────────── */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-2">
-            <Info size={15} className="text-hn-600 dark:text-hn-400" />
-            Indicadores Informativos del Periodo
-          </h2>
-          <span className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
-            Haz clic en un indicador para acceder directamente con sus filtros aplicados
-          </span>
-        </div>
-
-        {isAdmin ? (
-          /* INDICADORES INFORMATIVOS DE ADMINISTRADOR:
-             6 tarjetas organizadas de forma espaciosa */
-          <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-4">
-            <InfoIndicatorCard
-              icon={Users}
-              label="Pacientes Activos"
-              value={totalActivePatients}
-              sub={`${connectedPatients} en línea`}
-              color="hn"
-              badge="Censo"
-              onClick={() => navigate('/monitoring')}
-            />
-            <InfoIndicatorCard
-              icon={Activity}
-              label="Total de Alertas"
-              value={totalAlertsInPeriod}
-              sub={`En ${dateRange.label}`}
-              color="indigo"
-              onClick={() => navigate('/alerts?status=todos')}
-            />
-            <InfoIndicatorCard
-              icon={Clock}
-              label="Alertas Pendientes"
-              value={pendingAlertsInPeriod}
-              sub="Por atender/cerrar"
-              color={pendingAlertsInPeriod > 0 ? 'amber' : 'emerald'}
-              onClick={() => navigate('/alerts?status=pendientes')}
-            />
-            <InfoIndicatorCard
-              icon={AlertTriangle}
-              label="Alertas Críticas"
-              value={criticalAlertsInPeriod}
-              sub="Prioridad alta/crítica"
-              color={criticalAlertsInPeriod > 0 ? 'rose' : 'slate'}
-              onClick={() => navigate('/alerts?criticality=critica')}
-            />
-            <InfoIndicatorCard
-              icon={Stethoscope}
-              label="Enfermeros Activos"
-              value={nurseShiftDistribution.total}
-              sub="Personal habilitado"
-              color="emerald"
-              onClick={() => navigate('/users?role=nurse')}
-            />
-            <InfoIndicatorCard
-              icon={Layers}
-              label="Distribución Turnos"
-              value={`${nurseShiftDistribution.matutino.count}M · ${nurseShiftDistribution.vespertino.count}V · ${nurseShiftDistribution.nocturno.count}N`}
-              sub="Rotación activa"
-              color="slate"
-              onClick={() => navigate('/users?tab=shifts')}
-            />
+      {isAdmin ? (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-2">
+              <TrendingUp size={15} className="text-hn-600 dark:text-hn-400" />
+              KPIs de Desempeño Administrativo y Calidad
+            </h2>
+            <span className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
+              Selecciona un KPI para ver fórmula, estándar y desglose detallado
+            </span>
           </div>
-        ) : (
-          /* INDICADORES INFORMATIVOS DE DOCTOR Y ENFERMERO:
-             5 tarjetas amplias (sin la palabra "Acelerómetro") */
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 sm:gap-5">
-            <InfoIndicatorCard
-              icon={Users}
-              label="Pacientes Activos"
-              value={totalActivePatients}
-              sub={`${connectedPatients} en línea`}
-              color="hn"
-              onClick={() => navigate('/monitoring')}
-            />
-            <InfoIndicatorCard
-              icon={Clock}
-              label="Alertas Pendientes"
-              value={pendingAlertsInPeriod}
-              sub="Por atender/cerrar"
-              color={pendingAlertsInPeriod > 0 ? 'amber' : 'emerald'}
-              onClick={() => navigate('/alerts?status=pendientes')}
-            />
-            <InfoIndicatorCard
-              icon={Activity}
-              label="Total de Alertas"
-              value={totalAlertsInPeriod}
-              sub={`En ${dateRange.label}`}
-              color="indigo"
-              onClick={() => navigate('/alerts?status=todos')}
-            />
-            <InfoIndicatorCard
-              icon={AlertTriangle}
-              label="Alertas Críticas"
-              value={criticalAlertsInPeriod}
-              sub="Máxima prioridad"
-              color={criticalAlertsInPeriod > 0 ? 'rose' : 'slate'}
-              onClick={() => navigate('/alerts?criticality=critica')}
-            />
-            <InfoIndicatorCard
-              icon={ShieldAlert}
-              label="Caídas Detectadas"
-              value={fallEventsInPeriod.length}
-              sub={`${confirmedFalls.length} confirmadas · ${pendingFalls.length} pendientes`}
-              color={fallEventsInPeriod.length > 0 ? 'rose' : 'emerald'}
-              onClick={() => navigate('/alerts?type=fall')}
-            />
-          </div>
-        )}
-      </div>
 
-      {/* ─────────────────────────────────────────────────────────
-          KPIS ESTRATÉGICOS (REORGANIZADOS PARA 1920x1080)
-      ───────────────────────────────────────────────────────── */}
-      <div className="space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-2">
-            <TrendingUp size={15} className="text-hn-600 dark:text-hn-400" />
-            {isAdmin ? 'KPIs de Desempeño Administrativo y Calidad' : 'KPIs de Desempeño Clínico y Operativo'}
-          </h2>
-          <span className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
-            Selecciona un KPI para ver fórmula, estándar y desglose detallado
-          </span>
-        </div>
-
-        {isAdmin ? (
-          /* 7 KPIS DE ADMINISTRADOR:
-             Estructura espaciosa de 4 columnas superiores + 3 columnas inferiores */
-          <div className="space-y-4 sm:space-y-5">
-            {/* Fila 1: 4 KPIs Estratégicos Clave */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
-              <KpiCard
-                id="admin-sla"
-                title="Cumplimiento del SLA"
-                value={adminKpis.slaCompliance}
-                unit="%"
-                prevValue={adminKpis.prevSlaCompliance}
-                delta={adminKpis.slaDelta}
-                isPercentageDelta={true}
-                higherIsBetter={true}
-                formula="Alertas Atendidas en SLA / Total × 100"
-                standard="Meta: ≥ 90%"
-                icon={CheckCircle2}
-                color="emerald"
-                isSelected={selectedKpiId === 'admin-sla'}
-                onSelect={setSelectedKpiId}
-              />
-              <KpiCard
-                id="admin-response"
-                title="Tiempo 1ª Respuesta"
-                value={adminKpis.avgResponseMin}
-                unit="min"
-                prevValue={adminKpis.prevAvgResponseMin}
-                delta={adminKpis.responseDelta}
-                higherIsBetter={false}
-                formula="Promedio hasta primera atención médica"
-                standard="Meta: < 10 min"
-                icon={Clock}
-                color="hn"
-                isSelected={selectedKpiId === 'admin-response'}
-                onSelect={setSelectedKpiId}
-              />
-              <KpiCard
-                id="admin-resolution"
-                title="Tiempo de Resolución"
-                value={adminKpis.avgResolutionMin}
-                unit="min"
-                prevValue={adminKpis.prevAvgResolutionMin}
-                delta={adminKpis.resolutionDelta}
-                higherIsBetter={false}
-                formula="Promedio hasta cierre de ticket"
-                standard="Meta: < 30 min"
-                icon={CheckCircle}
-                color="indigo"
-                isSelected={selectedKpiId === 'admin-resolution'}
-                onSelect={setSelectedKpiId}
-              />
-              <KpiCard
-                id="admin-coverage"
-                title="Cobertura de Monitoreo"
-                value={adminKpis.monitoringCoverage}
-                unit="%"
-                prevValue={adminKpis.prevMonitoringCoverage}
-                delta={adminKpis.coverageDelta}
-                isPercentageDelta={true}
-                higherIsBetter={true}
-                formula="Brazaletes conectados / Censo × 100"
-                standard="Meta: ≥ 95%"
-                icon={Wifi}
-                color="emerald"
-                isSelected={selectedKpiId === 'admin-coverage'}
-                onSelect={setSelectedKpiId}
-              />
-            </div>
-
-            {/* Fila 2: 3 KPIs Operativos y Clínicos */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-5">
-              <KpiCard
-                id="admin-falls"
-                title="Tasa Caídas Confirmadas"
-                value={adminKpis.fallRate}
-                unit="%"
-                prevValue={adminKpis.prevFallRate}
-                delta={adminKpis.fallDelta}
-                isPercentageDelta={true}
-                higherIsBetter={false}
-                formula="Caídas confirmadas / Detectadas × 100"
-                standard="Meta: < 20%"
-                icon={AlertTriangle}
-                color="rose"
-                isSelected={selectedKpiId === 'admin-falls'}
-                onSelect={setSelectedKpiId}
-              />
-              <KpiCard
-                id="admin-out-range"
-                title="Pacientes Fuera de Rango"
-                value={adminKpis.outOfRangePct}
-                unit="%"
-                prevValue={adminKpis.prevOutOfRangePct}
-                delta={adminKpis.outOfRangeDelta}
-                isPercentageDelta={true}
-                higherIsBetter={false}
-                formula="Pacientes anómalos / Censo × 100"
-                standard="Meta: < 20%"
-                icon={Activity}
-                color="amber"
-                isSelected={selectedKpiId === 'admin-out-range'}
-                onSelect={setSelectedKpiId}
-              />
-              <KpiCard
-                id="admin-load"
-                title="Carga Alertas por Enfermero"
-                value={adminKpis.alertsPerNurse}
-                unit="alertas"
-                prevValue={adminKpis.prevAlertsPerNurse}
-                delta={adminKpis.loadDelta}
-                higherIsBetter={false}
-                formula="Total alertas / Enfermeros activos"
-                standard="Carga balanceada"
-                icon={Users}
-                color="hn"
-                isSelected={selectedKpiId === 'admin-load'}
-                onSelect={setSelectedKpiId}
-              />
-            </div>
-          </div>
-        ) : (
-          /* 4 KPIS DE DOCTOR Y ENFERMERO */
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+          {/* 4 Métricas Clave de Decisión en Fila Horizontal */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
             <KpiCard
-              id="clinical-coverage"
-              title="Cobertura de Monitoreo"
-              value={clinicalKpis.coverage}
+              id="admin-sla"
+              title="Cumplimiento del SLA"
+              value={adminKpis.slaCompliance}
               unit="%"
-              prevValue={clinicalKpis.prevCoverage}
-              delta={clinicalKpis.coverageDelta}
+              prevValue={adminKpis.prevSlaCompliance}
+              delta={adminKpis.slaDelta}
               isPercentageDelta={true}
               higherIsBetter={true}
-              formula="Pacientes en línea / Censo × 100"
-              standard="Meta: ≥ 95.0%"
-              icon={Wifi}
+              formula="Alertas Atendidas en SLA / Total × 100"
+              standard="Meta: ≥ 90%"
+              icon={CheckCircle2}
               color="emerald"
-              isSelected={selectedKpiId === 'clinical-coverage'}
+              isSelected={selectedKpiId === 'admin-sla'}
               onSelect={setSelectedKpiId}
             />
             <KpiCard
-              id="clinical-out-range"
-              title="Pacientes Fuera de Rango"
-              value={clinicalKpis.outOfRange}
-              unit="%"
-              prevValue={clinicalKpis.prevOutOfRange}
-              delta={clinicalKpis.outOfRangeDelta}
-              isPercentageDelta={true}
+              id="admin-response"
+              title="Tiempo 1ª Respuesta"
+              value={adminKpis.avgResponseMin}
+              unit="min"
+              prevValue={adminKpis.prevAvgResponseMin}
+              delta={adminKpis.responseDelta}
               higherIsBetter={false}
-              formula="Pacientes alterados / Censo × 100"
-              standard="Meta: < 20.0%"
-              icon={Activity}
-              color="amber"
-              isSelected={selectedKpiId === 'clinical-out-range'}
+              formula="Promedio hasta primera atención médica"
+              standard="Meta: < 10 min"
+              icon={Clock}
+              color="hn"
+              isSelected={selectedKpiId === 'admin-response'}
               onSelect={setSelectedKpiId}
+            />
+            <KpiCard
+              id="admin-resolution"
+              title="Tiempo de Resolución"
+              value={adminKpis.avgResolutionMin}
+              unit="min"
+              prevValue={adminKpis.prevAvgResolutionMin}
+              delta={adminKpis.resolutionDelta}
+              higherIsBetter={false}
+              formula="Promedio hasta cierre de ticket"
+              standard="Meta: < 30 min"
+              icon={CheckCircle}
+              color="indigo"
+              isSelected={selectedKpiId === 'admin-resolution'}
+              onSelect={setSelectedKpiId}
+            />
+            <KpiCard
+              id="admin-coverage"
+              title="Cobertura de Monitoreo"
+              value={adminKpis.monitoringCoverage}
+              unit="%"
+              prevValue={adminKpis.prevMonitoringCoverage}
+              delta={adminKpis.coverageDelta}
+              isPercentageDelta={true}
+              higherIsBetter={true}
+              formula="Brazaletes conectados / Censo × 100"
+              standard="Meta: ≥ 95%"
+              icon={Wifi}
+              color="emerald"
+              isSelected={selectedKpiId === 'admin-coverage'}
+              onSelect={setSelectedKpiId}
+            />
+          </div>
+
+          {/* Sección Desplegable de Administrador: «Indicadores adicionales» */}
+          <div className="space-y-4 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowAdminAdditionalIndicators(prev => !prev)}
+              className="w-full flex items-center justify-between p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-hn-500/30 shadow-xs transition-all cursor-pointer group text-left"
+            >
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-hn-50 dark:bg-hn-500/10 text-hn-700 dark:text-hn-400 flex items-center justify-center font-bold shrink-0 group-hover:scale-105 transition-transform">
+                  <Layers size={20} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                      Indicadores adicionales
+                    </span>
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                      {showAdminAdditionalIndicators ? 'Desplegado' : 'Paneles secundarios'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
+                    {showAdminAdditionalIndicators
+                      ? 'Haz clic para contraer esta sección y conservar una vista limpia'
+                      : 'Consulta censo, alertas críticas y pendientes, enfermeros habilitados, rotación y métricas de riesgo'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-400 group-hover:text-hn-600 dark:group-hover:text-hn-400 transition-colors">
+                <span>{showAdminAdditionalIndicators ? 'Contraer sección' : 'Consultar indicadores'}</span>
+                {showAdminAdditionalIndicators ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
+              </div>
+            </button>
+
+            {showAdminAdditionalIndicators && (
+              <div className="space-y-6 animate-in fade-in slide-in-from-top-3 duration-200">
+                {/* 1. Tarjetas Informativas Secundarias */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-black text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                    <Info size={14} className="text-hn-600" />
+                    Censo Asistencial y Personal
+                  </h3>
+                  <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+                    <InfoIndicatorCard
+                      icon={Users}
+                      label="Pacientes Activos"
+                      value={totalActivePatients}
+                      sub={`${connectedPatients} en línea`}
+                      color="hn"
+                      badge="Censo"
+                      onClick={() => navigate('/monitoring')}
+                    />
+                    <InfoIndicatorCard
+                      icon={Activity}
+                      label="Total de Alertas"
+                      value={totalAlertsInPeriod}
+                      sub={`En ${dateRange.label}`}
+                      color="indigo"
+                      onClick={() => navigate('/alerts?status=todos')}
+                    />
+                    <InfoIndicatorCard
+                      icon={Clock}
+                      label="Alertas Pendientes"
+                      value={pendingAlertsInPeriod}
+                      sub="Por atender/cerrar"
+                      color={pendingAlertsInPeriod > 0 ? 'amber' : 'emerald'}
+                      onClick={() => navigate('/alerts?status=pendientes')}
+                    />
+                    <InfoIndicatorCard
+                      icon={AlertTriangle}
+                      label="Alertas Críticas"
+                      value={criticalAlertsInPeriod}
+                      sub="Prioridad alta/crítica"
+                      color={criticalAlertsInPeriod > 0 ? 'rose' : 'slate'}
+                      badge="Atención Inmediata"
+                      onClick={() => navigate('/alerts?criticality=critica')}
+                    />
+                    <InfoIndicatorCard
+                      icon={Stethoscope}
+                      label="Enfermeros Activos"
+                      value={nurseShiftDistribution.total}
+                      sub="Personal habilitado"
+                      color="emerald"
+                      onClick={() => navigate('/users?role=nurse')}
+                    />
+                    <InfoIndicatorCard
+                      icon={Layers}
+                      label="Distribución Turnos"
+                      value={`${nurseShiftDistribution.matutino.count}M · ${nurseShiftDistribution.vespertino.count}V · ${nurseShiftDistribution.nocturno.count}N`}
+                      sub="Rotación activa"
+                      color="slate"
+                      onClick={() => navigate('/users?tab=shifts')}
+                    />
+                  </div>
+                </div>
+
+                {/* 2. KPIs Secundarios de Administrador */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-black text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                    <TrendingUp size={14} className="text-hn-600" />
+                    Métricas de Riesgo y Carga Operativa
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-5">
+                    <KpiCard
+                      id="admin-falls"
+                      title="Tasa Caídas Confirmadas"
+                      value={adminKpis.fallRate}
+                      unit="%"
+                      prevValue={adminKpis.prevFallRate}
+                      delta={adminKpis.fallDelta}
+                      isPercentageDelta={true}
+                      higherIsBetter={false}
+                      formula="Caídas confirmadas / Detectadas × 100"
+                      standard="Meta: < 20%"
+                      icon={AlertTriangle}
+                      color="rose"
+                      isSelected={selectedKpiId === 'admin-falls'}
+                      onSelect={setSelectedKpiId}
+                    />
+                    <KpiCard
+                      id="admin-out-range"
+                      title="Pacientes Fuera de Rango"
+                      value={adminKpis.outOfRangePct}
+                      unit="%"
+                      prevValue={adminKpis.prevOutOfRangePct}
+                      delta={adminKpis.outOfRangeDelta}
+                      isPercentageDelta={true}
+                      higherIsBetter={false}
+                      formula="Pacientes anómalos / Censo × 100"
+                      standard="Meta: < 20%"
+                      icon={Activity}
+                      color="amber"
+                      isSelected={selectedKpiId === 'admin-out-range'}
+                      onSelect={setSelectedKpiId}
+                    />
+                    <KpiCard
+                      id="admin-load"
+                      title="Carga Alertas por Enfermero"
+                      value={adminKpis.alertsPerNurse}
+                      unit="alertas"
+                      prevValue={adminKpis.prevAlertsPerNurse}
+                      delta={adminKpis.loadDelta}
+                      higherIsBetter={false}
+                      formula="Total alertas / Enfermeros activos"
+                      standard="Carga balanceada"
+                      icon={Users}
+                      color="hn"
+                      isSelected={selectedKpiId === 'admin-load'}
+                      onSelect={setSelectedKpiId}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        /* VISTA PRINCIPAL DOCTOR Y ENFERMERO: 4 Prioridades Asistenciales y Estado Clínico en Fila Horizontal */
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-2">
+              <TrendingUp size={15} className="text-hn-600 dark:text-hn-400" />
+              Prioridades Asistenciales y Estado Clínico
+            </h2>
+            <span className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
+              Selecciona un KPI para ver fórmula, estándar y desglose detallado
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
+            <InfoIndicatorCard
+              icon={AlertTriangle}
+              label="Alertas Críticas"
+              value={criticalAlertsInPeriod}
+              sub="Máxima prioridad asistencial"
+              color={criticalAlertsInPeriod > 0 ? 'rose' : 'slate'}
+              badge="Inmediato"
+              onClick={() => navigate('/alerts?criticality=critica')}
+            />
+            <InfoIndicatorCard
+              icon={Clock}
+              label="Alertas Pendientes"
+              value={pendingAlertsInPeriod}
+              sub="Por atender/cerrar"
+              color={pendingAlertsInPeriod > 0 ? 'amber' : 'emerald'}
+              onClick={() => navigate('/alerts?status=pendientes')}
             />
             <KpiCard
               id="clinical-timely-followup"
@@ -2036,14 +2022,128 @@ export default function DashboardPage() {
               higherIsBetter={true}
               formula="Críticas atendidas ≤ 5 min / Total × 100"
               standard="Meta: ≥ 95.0%"
-              icon={AlertTriangle}
+              icon={ShieldAlert}
               color="rose"
               isSelected={selectedKpiId === 'clinical-critical-care'}
               onSelect={setSelectedKpiId}
             />
           </div>
-        )}
-      </div>
+
+          {/* Sección Desplegable de Doctor / Enfermero: «Indicadores adicionales» */}
+          <div className="space-y-4 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowClinicalAdditionalIndicators(prev => !prev)}
+              className="w-full flex items-center justify-between p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-hn-500/30 shadow-xs transition-all cursor-pointer group text-left"
+            >
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-hn-50 dark:bg-hn-500/10 text-hn-700 dark:text-hn-400 flex items-center justify-center font-bold shrink-0 group-hover:scale-105 transition-transform">
+                  <Layers size={20} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                      Indicadores adicionales
+                    </span>
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                      {showClinicalAdditionalIndicators ? 'Desplegado' : 'Censo y cobertura'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
+                    {showClinicalAdditionalIndicators
+                      ? 'Haz clic para contraer esta sección y conservar una vista limpia'
+                      : 'Consulta censo de pacientes, alertas totales acumuladas, caídas detectadas y cobertura de monitoreo'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-400 group-hover:text-hn-600 dark:group-hover:text-hn-400 transition-colors">
+                <span>{showClinicalAdditionalIndicators ? 'Contraer sección' : 'Consultar indicadores'}</span>
+                {showClinicalAdditionalIndicators ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
+              </div>
+            </button>
+
+            {showClinicalAdditionalIndicators && (
+              <div className="space-y-6 animate-in fade-in slide-in-from-top-3 duration-200">
+                {/* 1. Tarjetas Informativas Secundarias */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-black text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                    <Info size={14} className="text-hn-600" />
+                    Censo Asistencial y Caídas
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <InfoIndicatorCard
+                      icon={Users}
+                      label="Pacientes Activos"
+                      value={totalActivePatients}
+                      sub={`${connectedPatients} en línea`}
+                      color="hn"
+                      onClick={() => navigate('/monitoring')}
+                    />
+                    <InfoIndicatorCard
+                      icon={Activity}
+                      label="Total de Alertas"
+                      value={totalAlertsInPeriod}
+                      sub={`En ${dateRange.label}`}
+                      color="indigo"
+                      onClick={() => navigate('/alerts?status=todos')}
+                    />
+                    <InfoIndicatorCard
+                      icon={ShieldAlert}
+                      label="Caídas Detectadas"
+                      value={fallEventsInPeriod.length}
+                      sub={`${confirmedFalls.length} confirmadas · ${pendingFalls.length} pendientes`}
+                      color={fallEventsInPeriod.length > 0 ? 'rose' : 'emerald'}
+                      onClick={() => navigate('/alerts?type=fall')}
+                    />
+                  </div>
+                </div>
+
+                {/* 2. KPIs Clínicos Secundarios */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-black text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                    <TrendingUp size={14} className="text-hn-600" />
+                    Cobertura y Estabilidad de Pacientes
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5">
+                    <KpiCard
+                      id="clinical-coverage"
+                      title="Cobertura de Monitoreo"
+                      value={clinicalKpis.coverage}
+                      unit="%"
+                      prevValue={clinicalKpis.prevCoverage}
+                      delta={clinicalKpis.coverageDelta}
+                      isPercentageDelta={true}
+                      higherIsBetter={true}
+                      formula="Pacientes en línea / Censo × 100"
+                      standard="Meta: ≥ 95.0%"
+                      icon={Wifi}
+                      color="emerald"
+                      isSelected={selectedKpiId === 'clinical-coverage'}
+                      onSelect={setSelectedKpiId}
+                    />
+                    <KpiCard
+                      id="clinical-out-range"
+                      title="Pacientes Fuera de Rango"
+                      value={clinicalKpis.outOfRange}
+                      unit="%"
+                      prevValue={clinicalKpis.prevOutOfRange}
+                      delta={clinicalKpis.outOfRangeDelta}
+                      isPercentageDelta={true}
+                      higherIsBetter={false}
+                      formula="Pacientes alterados / Censo × 100"
+                      standard="Meta: < 20.0%"
+                      icon={Activity}
+                      color="amber"
+                      isSelected={selectedKpiId === 'clinical-out-range'}
+                      onSelect={setSelectedKpiId}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ─────────────────────────────────────────────────────────
           GRÁFICAS INTERACTIVAS (REORGANIZADAS PARA 1920x1080)
@@ -2406,6 +2506,12 @@ export default function DashboardPage() {
                 </ResponsiveContainer>
               </div>
             </div>
+
+            {/* Gráfica 5: Comportamiento General de Parámetros Fisiológicos (Doctor y Enfermero) */}
+            <PhysiologicalStatsChart
+              dateRange={dateRange}
+              period={period}
+            />
           </div>
         )}
       </div>

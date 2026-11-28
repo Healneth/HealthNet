@@ -931,13 +931,25 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
   loadPatientsFromDb: async () => {
     try {
-      const [patients, dbAlerts] = await Promise.all([
+      const [patients, dbAlerts, dbTickets] = await Promise.all([
         patientsService.getPatients(),
-        patientsService.getAlerts()
+        patientsService.getAlerts(),
+        patientsService.getTickets()
       ])
+
+      // Consolidar alertas y tickets remotos sin duplicar folios ni IDs
+      const allRemoteAlerts = [...dbAlerts]
+      dbTickets.forEach(t => {
+        const exists = allRemoteAlerts.some(a =>
+          (t.eventId && a.eventId === t.eventId) ||
+          (t.folio && a.folio === t.folio) ||
+          a.id === t.id
+        )
+        if (!exists) allRemoteAlerts.unshift(t)
+      })
       
       // Si la API remota no devolvió registros (modo local o API en despliegue), preservar estado local sin vaciar nada
-      if (patients.length === 0 && dbAlerts.length === 0) {
+      if (patients.length === 0 && allRemoteAlerts.length === 0) {
         return
       }
 
@@ -961,7 +973,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
             
             // Mezclar alertas del dispositivo preservando las locales existentes
             const existingDevAlerts = prev?.alerts || []
-            const newDeviceDbAlerts = dbAlerts.filter(a => a.deviceId === p.deviceId)
+            const newDeviceDbAlerts = allRemoteAlerts.filter(a => a.deviceId === p.deviceId)
             const mergedDevAlerts = [...existingDevAlerts]
             newDeviceDbAlerts.forEach(dbA => {
               const idx = mergedDevAlerts.findIndex(a =>
@@ -994,8 +1006,8 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
         // Combinar alertas remotas con las locales sin borrar las existentes
         const mergedAlerts = [...state.alerts]
-        if (dbAlerts.length > 0) {
-          dbAlerts.forEach((dbA) => {
+        if (allRemoteAlerts.length > 0) {
+          allRemoteAlerts.forEach((dbA) => {
             const idx = mergedAlerts.findIndex(a =>
               (dbA.eventId && a.eventId === dbA.eventId) ||
               (dbA.folio && a.folio === dbA.folio) ||
@@ -1619,53 +1631,21 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
   removeDevice: async (deviceId) => {
     const authUser = getCurrentAuthUser()
-    // RBAC: Únicamente el Administrador puede eliminar pacientes permanentemente
+    // RBAC e Inmutabilidad: En HealthNet la información médica es inmutable; no se permite borrado físico.
+    // Se ejecuta baja asistencial lógica (archivo) para conservar íntegro el historial clínico.
     if (authUser && authUser.role !== 'admin') {
-      console.warn('[Store] Acceso denegado: Solo el Administrador puede eliminar pacientes.')
-      throw new Error('Solo el Administrador tiene autorización para dar de baja definitiva a un paciente.')
+      console.warn('[Store] Acceso denegado: Solo el Administrador puede dar de baja a un paciente.')
+      throw new Error('Solo el Administrador tiene autorización para archivar y dar de baja asistencial a un paciente.')
     }
 
     try {
-      await patientsService.deletePatient(deviceId)
+      await useDeviceStore.getState().archivePatient(
+        deviceId,
+        `Baja asistencial / Archivo por administración (${authUser?.fullName || 'Administrador'})`
+      )
     } catch (err) {
-      console.error('[Store] Error eliminando paciente de la BD:', err)
+      console.error('[Store] Error archivando paciente:', err)
     }
-
-    if (authUser) {
-      logAuditEvent({
-        userId: authUser.id,
-        userEmail: authUser.email,
-        userRole: authUser.role,
-        userName: authUser.fullName,
-        action: 'DELETE_PATIENT',
-        entityType: 'patient',
-        entityId: deviceId,
-        details: `Baja definitiva del paciente y brazalete ${deviceId}`
-      }).catch(() => {})
-    }
-
-    const settingsMap = loadSettingsMap()
-    delete settingsMap[deviceId]
-    saveSettingsMap(settingsMap)
-
-    // Detener y remover del simulador para que no siga generando telemetría en segundo plano
-    try {
-      simulatorService.stopDevice(deviceId)
-      simulatorService.removeDevice(deviceId)
-    } catch (e) {
-      console.warn('[Store] Error al detener simulador de dispositivo eliminado:', e)
-    }
-
-    // Registrar en lista negra de eliminados para que no vuelva a auto-aparecer
-    addDeletedDevice(deviceId)
-
-    set((state) => {
-      const { [deviceId]: _, ...rest } = state.devices
-      return {
-        devices: rest,
-        alerts: state.alerts.filter(a => a.deviceId !== deviceId),
-      }
-    })
   },
 
   updateDeviceProfile: async (deviceId, prof) => {
@@ -1985,8 +1965,14 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       patientsService.saveAlert(pendingThresholdAlert).catch(() => {})
     }
 
+    let registeredPatientId: string | undefined = undefined
     try {
-      await patientsService.savePatient(deviceId, fullProfile, fullConfig)
+      const saved = await patientsService.savePatient(deviceId, fullProfile, fullConfig)
+      if (saved?.patientId) {
+        registeredPatientId = saved.patientId
+        fullProfile.id = saved.patientId
+        fullProfile.patientId = saved.patientId
+      }
     } catch (err) {
       console.error('[Store] Error registrando paciente en la BD:', err)
     }
@@ -2013,6 +1999,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
     const newDevice: DeviceState = {
       deviceId,
+      patientId: registeredPatientId,
       patientName,
       connected: false,
       lastSeen: Date.now(),

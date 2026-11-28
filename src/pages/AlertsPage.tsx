@@ -54,7 +54,10 @@ export default function AlertsPage() {
 
   // Filtros y Búsqueda
   const [searchQuery, setSearchQuery] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'todos' | 'pendientes' | TicketStatus>('todos')
+  // Por defecto 'activos': muestra únicamente los tickets en seguimiento (pendientes y en proceso)
+  const [statusFilter, setStatusFilter] = useState<'activos' | 'todos' | 'pendientes' | TicketStatus>('activos')
+  // Filtro temporal para tickets completados según fecha de cierre
+  const [completedTimeFilter, setCompletedTimeFilter] = useState<'todos' | 'dia' | 'semana' | 'mes'>('todos')
   const [typeFilter, setTypeFilter] = useState<string>('todos')
   const [criticalityFilter, setCriticalityFilter] = useState<'todas' | TicketCriticality>('todas')
   const [shiftFilter, setShiftFilter] = useState<'todos' | ShiftType>('todos')
@@ -68,7 +71,7 @@ export default function AlertsPage() {
   // Reiniciar a página 1 cuando se modifican los filtros o la búsqueda (evita registros omitidos o vacíos)
   useEffect(() => {
     setCurrentPage(1)
-  }, [searchQuery, statusFilter, typeFilter, criticalityFilter, shiftFilter, patientFilter, nurseFilter])
+  }, [searchQuery, statusFilter, completedTimeFilter, typeFilter, criticalityFilter, shiftFilter, patientFilter, nurseFilter])
 
   // Sincronizar automáticamente con query parameters (cuando se redirige desde Dashboard)
   useEffect(() => {
@@ -77,8 +80,12 @@ export default function AlertsPage() {
     const c = searchParams.get('criticality')
 
     if (s) {
-      if (s === 'pendientes') {
+      if (s === 'activos') {
+        setStatusFilter('activos')
+      } else if (s === 'pendientes') {
         setStatusFilter('pendientes')
+      } else if (s === 'todos') {
+        setStatusFilter('todos')
       } else if (['recibido', 'en_progreso', 'completado'].includes(s)) {
         setStatusFilter(s as TicketStatus)
       }
@@ -227,10 +234,36 @@ export default function AlertsPage() {
       }
 
       // 2. Filtro por Estado
-      if (statusFilter === 'pendientes') {
+      if (statusFilter === 'activos') {
+        // En la primera vista, mostrar únicamente tickets en seguimiento (pendientes y en proceso)
+        // Los tickets completados o cerrados no deben aparecer en esta vista inicial
+        if (st === 'completado') return false
+      } else if (statusFilter === 'pendientes') {
         if (st === 'completado') return false
       } else if (statusFilter !== 'todos' && st !== statusFilter) {
         return false
+      }
+
+      // 2.1. Filtros de tiempo para tickets completados (según fecha de cierre/atención, no solo creación)
+      if (st === 'completado' && completedTimeFilter !== 'todos') {
+        const closedAt = Number(
+          ticket.completedAt ||
+          ticket.attendedAt ||
+          ticket.activityLog?.find(a => a.action === 'COMPLETADO')?.timestamp ||
+          ticket.timestamp ||
+          0
+        )
+        const now = Date.now()
+        if (completedTimeFilter === 'dia') {
+          // Últimas 24 horas desde que fue cerrado
+          if (now - closedAt > 24 * 60 * 60 * 1000) return false
+        } else if (completedTimeFilter === 'semana') {
+          // Últimos 7 días desde que fue cerrado
+          if (now - closedAt > 7 * 24 * 60 * 60 * 1000) return false
+        } else if (completedTimeFilter === 'mes') {
+          // Últimos 30 días desde que fue cerrado
+          if (now - closedAt > 30 * 24 * 60 * 60 * 1000) return false
+        }
       }
 
       // 3. Filtro por Tipo de Evento / Alerta
@@ -272,7 +305,7 @@ export default function AlertsPage() {
 
       return true
     })
-  }, [alerts, devices, searchQuery, statusFilter, typeFilter, criticalityFilter, shiftFilter, patientFilter, nurseFilter, user, availableNurses])
+  }, [alerts, devices, searchQuery, statusFilter, completedTimeFilter, typeFilter, criticalityFilter, shiftFilter, patientFilter, nurseFilter, user, availableNurses])
 
   // Registros paginados correspondientes a la página y tamaño actual
   const paginatedTickets = useMemo(() => {
@@ -455,7 +488,8 @@ export default function AlertsPage() {
 
   const handleClearFilters = () => {
     setSearchQuery('')
-    setStatusFilter('todos')
+    setStatusFilter('activos')
+    setCompletedTimeFilter('todos')
     setTypeFilter('todos')
     setCriticalityFilter('todas')
     setShiftFilter('todos')
@@ -466,7 +500,7 @@ export default function AlertsPage() {
   }
 
   const hasActiveFilters = Boolean(
-    searchQuery || statusFilter !== 'todos' || typeFilter !== 'todos' ||
+    searchQuery || statusFilter !== 'activos' || completedTimeFilter !== 'todos' || typeFilter !== 'todos' ||
     criticalityFilter !== 'todas' || shiftFilter !== 'todos' || patientFilter !== 'todos' ||
     nurseFilter !== 'todos'
   )
@@ -513,7 +547,7 @@ export default function AlertsPage() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {/* KPI: Recibidos */}
         <div
-          onClick={() => setStatusFilter(statusFilter === 'recibido' ? 'todos' : 'recibido')}
+          onClick={() => setStatusFilter(statusFilter === 'recibido' ? 'activos' : 'recibido')}
           className={`p-5 rounded-3xl border transition-all cursor-pointer shadow-sm ${
             statusFilter === 'recibido'
               ? 'bg-sky-50 dark:bg-sky-500/10 border-sky-400 ring-2 ring-sky-400/20'
@@ -539,7 +573,7 @@ export default function AlertsPage() {
 
         {/* KPI: En Progreso */}
         <div
-          onClick={() => setStatusFilter(statusFilter === 'en_progreso' ? 'todos' : 'en_progreso')}
+          onClick={() => setStatusFilter(statusFilter === 'en_progreso' ? 'activos' : 'en_progreso')}
           className={`p-5 rounded-3xl border transition-all cursor-pointer shadow-sm ${
             statusFilter === 'en_progreso'
               ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-400 ring-2 ring-amber-400/20'
@@ -565,7 +599,7 @@ export default function AlertsPage() {
 
         {/* KPI: Completados */}
         <div
-          onClick={() => setStatusFilter(statusFilter === 'completado' ? 'todos' : 'completado')}
+          onClick={() => setStatusFilter(statusFilter === 'completado' ? 'activos' : 'completado')}
           className={`p-5 rounded-3xl border transition-all cursor-pointer shadow-sm ${
             statusFilter === 'completado'
               ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-400 ring-2 ring-emerald-400/20'
@@ -664,11 +698,11 @@ export default function AlertsPage() {
               onChange={e => setStatusFilter(e.target.value as typeof statusFilter)}
               className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200 font-bold focus:outline-none focus:ring-2 focus:ring-hn-800/30"
             >
-              <option value="todos">Todos los Estados</option>
-              <option value="pendientes">Pendientes (Recibidos + En Curso)</option>
-              <option value="recibido">Recibidos</option>
-              <option value="en_progreso">En Progreso</option>
-              <option value="completado">Completados</option>
+              <option value="activos">En Seguimiento (Pendientes + En Curso)</option>
+              <option value="recibido">Solo Recibidos</option>
+              <option value="en_progreso">Solo En Progreso</option>
+              <option value="completado">Completados (Cerrados)</option>
+              <option value="todos">Historial Completo (Todos)</option>
             </select>
           </div>
 
@@ -760,6 +794,53 @@ export default function AlertsPage() {
             </select>
           </div>
         </div>
+
+        {/* Filtros de Tiempo para Tickets Completados / Cerrados */}
+        {statusFilter === 'completado' && (
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 animate-in fade-in duration-150">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20 flex items-center justify-center shrink-0">
+                <Calendar size={15} />
+              </div>
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-black text-slate-800 dark:text-white">
+                    Periodo de cierre o resolución del ticket
+                  </span>
+                  <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.2 rounded-md">
+                    Cierre Asistencial
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Filtra los tickets atendidos según la fecha en que fueron cerrados por el personal médico o de enfermería
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-2xl">
+              {(
+                [
+                  { id: 'dia', label: 'Día (24 horas)' },
+                  { id: 'semana', label: 'Última Semana' },
+                  { id: 'mes', label: 'Último Mes' },
+                  { id: 'todos', label: 'Historial Completo' },
+                ] as const
+              ).map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCompletedTimeFilter(opt.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    completedTimeFilter === opt.id
+                      ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Resumen de Filtros y Limpieza */}
         <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500">

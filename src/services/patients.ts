@@ -30,6 +30,8 @@ export interface ApiPatient {
   gender?: string
   weight?: string
   height?: string
+  weight_kg?: number | string | null
+  height_cm?: number | string | null
   phone?: string
   contact_name?: string
   contact_phone?: string
@@ -72,17 +74,35 @@ export function mapDbPatientToState(dbPatient: ApiPatient): PatientData {
   const isArchived = Boolean(dbPatient.is_archived || dbPatient.is_active === false)
   const archivedAt = dbPatient.archived_at ? (typeof dbPatient.archived_at === 'number' ? dbPatient.archived_at : new Date(dbPatient.archived_at).getTime()) : undefined
 
+  // Somatometría: interpreta weight_kg / height_cm con fallback a weight / height
+  const rawWeight = dbPatient.weight_kg !== undefined && dbPatient.weight_kg !== null
+    ? Number(dbPatient.weight_kg)
+    : (dbPatient.weight ? Number(String(dbPatient.weight).replace(/[^0-9.]/g, '')) : NaN)
+  const formattedWeight = !isNaN(rawWeight) && rawWeight > 0
+    ? `${rawWeight} kg`
+    : (dbPatient.weight && dbPatient.weight !== '0' && dbPatient.weight !== '—' ? String(dbPatient.weight) : '—')
+
+  const rawHeight = dbPatient.height_cm !== undefined && dbPatient.height_cm !== null
+    ? Number(dbPatient.height_cm)
+    : (dbPatient.height ? Number(String(dbPatient.height).replace(/[^0-9.]/g, '')) : NaN)
+  const formattedHeight = !isNaN(rawHeight) && rawHeight > 0
+    ? (rawHeight > 3 ? `${(rawHeight / 100).toFixed(2)} m` : `${rawHeight} m`)
+    : (dbPatient.height && dbPatient.height !== '0' && dbPatient.height !== '—' ? String(dbPatient.height) : '—')
+
   return {
     deviceId: dbPatient.device_id,
     patientId: dbPatient.id,
     patientName,
     profile: {
       id: dbPatient.id,
+      patientId: dbPatient.id,
       name: patientName,
       age: dbPatient.age || '65',
       gender: dbPatient.gender === 'Mujer' ? 'Mujer' : 'Hombre',
-      weight: dbPatient.weight || '',
-      height: dbPatient.height || '',
+      weight: formattedWeight,
+      height: formattedHeight,
+      weight_kg: !isNaN(rawWeight) && rawWeight >= 0 ? rawWeight : null,
+      height_cm: !isNaN(rawHeight) && rawHeight >= 0 ? rawHeight : null,
       phone: dbPatient.phone || '',
       emergencyContactName: contactName,
       emergencyContactPhone: contactPhone,
@@ -168,15 +188,30 @@ class PatientsService {
 
     try {
       const isUuid = (v?: string) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())
+      const resolvedPatientId = isUuid(profile.id) ? profile.id : (isUuid(profile.patientId) ? profile.patientId : undefined)
+
+      const parseNum = (v?: string | number | null) => {
+        if (v === undefined || v === null) return 0
+        const cleaned = String(v).replace(/[^0-9.]/g, '')
+        if (!cleaned) return 0
+        const n = parseFloat(cleaned)
+        return isNaN(n) ? 0 : n
+      }
+
       const payload = {
         deviceId,
-        id: isUuid(profile.id) ? profile.id : undefined,
+        device_id: deviceId,
+        id: resolvedPatientId,
+        patientId: resolvedPatientId,
+        patient_id: resolvedPatientId,
         name: profile.name,
         full_name: profile.name,
         age: profile.age,
         gender: profile.gender === 'Mujer' ? 'Mujer' : 'Hombre',
         weight: profile.weight,
         height: profile.height,
+        weight_kg: parseNum(profile.weight_kg !== undefined ? profile.weight_kg : profile.weight),
+        height_cm: parseNum(profile.height_cm !== undefined ? profile.height_cm : profile.height),
         phone: profile.phone,
         contact_name: profile.emergencyContactName || profile.emergencyContact,
         contact_phone: profile.emergencyContactPhone,
@@ -220,7 +255,20 @@ class PatientsService {
         throw new Error(errorData.message || `HTTP error! status: ${response.status}`)
       }
 
-      const data: ApiPatient = await response.json()
+      const data: any = await response.json()
+      if (data && data.id && !data.full_name && !data.name) {
+        return {
+          deviceId: data.deviceId || deviceId,
+          patientId: data.id,
+          patientName: profile.name,
+          profile: {
+            ...profile,
+            id: data.id,
+            patientId: data.id,
+          },
+          config,
+        }
+      }
       return mapDbPatientToState(data)
     } catch (err) {
       console.error(`[PatientsService] Error guardando paciente para ${deviceId}:`, err)
@@ -229,25 +277,12 @@ class PatientsService {
   }
 
   /**
-   * Elimina un paciente de la base de datos
+   * En HealthNet rige la inmutabilidad clínica hospitalaria:
+   * No se permite borrado físico de pacientes. Toda baja se procesa como archivo lógico.
    */
   async deletePatient(deviceId: string): Promise<void> {
-    if (!isApiConfigured()) return
-
-    try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${deviceId}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders()
-      })
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}))
-        throw new Error(errorData.message || `HTTP error! status: ${response.status}`)
-      }
-    } catch (err) {
-      console.error(`[PatientsService] Error eliminando paciente ${deviceId}:`, err)
-      throw err
-    }
+    console.warn(`[PatientsService] Inmutabilidad clínica: Redirigiendo baja de paciente ${deviceId} a baja asistencial lógica (archivo).`)
+    return this.archivePatient(deviceId, 'Baja asistencial lógica')
   }
 
   /**
@@ -299,6 +334,91 @@ class PatientsService {
       }))
     } catch (err) {
       console.error('[PatientsService] Error obteniendo alertas:', err)
+      return []
+    }
+  }
+
+  /**
+   * Obtiene los tickets clínicos completos desde la API de backend (PostgreSQL table: tickets),
+   * incluyendo notas de atención, historial de transferencias y bitácora inmutable.
+   */
+  async getTickets(): Promise<Alert[]> {
+    if (!isApiConfigured()) return []
+
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets`, {
+        method: 'GET',
+        headers: getAuthHeaders()
+      })
+
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`)
+      }
+
+      const resData = await response.json()
+      const rawTickets = Array.isArray(resData) ? resData : (resData.data || resData.items || [])
+      return rawTickets.map((t: any) => ({
+        id: t.id,
+        folio: t.folio || `TCK-${new Date(t.created_at || Date.now()).getFullYear()}-${String(t.id).slice(-4)}`,
+        deviceId: t.device_id,
+        patientId: t.patient_uuid || t.patient_id,
+        patientName: t.patient_name,
+        roomNumber: t.room_number,
+        floor: t.floor,
+        type: t.alert_type || t.type || 'emergency_button',
+        origin: t.origin || 'SENSOR',
+        eventId: t.event_id,
+        title: t.title || t.description || 'Ticket Clínico',
+        description: t.description || t.title || '',
+        criticality: (t.criticality || 'alta').toLowerCase(),
+        clinicalValue: t.clinical_value,
+        message: t.description || t.title,
+        timestamp: Number(t.timestamp || (t.created_at ? new Date(t.created_at).getTime() : Date.now())),
+        acknowledged: t.status === 'en_progreso' || t.status === 'resuelto' || t.status === 'completado',
+        status: t.status || 'recibido',
+        currentStatus: t.status || 'recibido',
+        assignedTo: t.assigned_nurse_name || t.assigned_to,
+        assignedNurseName: t.assigned_nurse_name || t.assigned_to,
+        nurseId: t.assigned_nurse_id || t.nurse_id,
+        isUnassigned: Boolean(t.is_unassigned || (!t.assigned_nurse_id && !t.assigned_nurse_name)),
+        originalNurseId: t.original_nurse_id,
+        originalNurseName: t.original_nurse_name,
+        shiftType: t.shift_type || 'matutino',
+        notes: (t.notes || []).map((n: any) => ({
+          id: n.id ? String(n.id) : `note-${Date.now()}`,
+          ticketId: n.ticket_id || t.id,
+          userId: n.user_id,
+          userName: n.user_name,
+          userRole: n.user_role,
+          text: n.note_text || n.text,
+          type: n.note_type || n.type || 'general',
+          createdAt: Number(n.created_at ? new Date(n.created_at).getTime() : Date.now()),
+        })),
+        transfers: (t.transfers || []).map((tr: any) => ({
+          id: tr.id ? String(tr.id) : `tr-${Date.now()}`,
+          ticketId: tr.ticket_id || t.id,
+          fromNurseId: tr.from_nurse_id,
+          fromNurseName: tr.from_nurse_name,
+          fromShiftType: tr.from_shift_type,
+          toNurseId: tr.to_nurse_id,
+          toNurseName: tr.to_nurse_name,
+          toShiftType: tr.to_shift_type,
+          reason: tr.reason,
+          transferredAt: Number(tr.created_at ? new Date(tr.created_at).getTime() : Date.now()),
+        })),
+        activityLog: (t.activity_log || []).map((act: any) => ({
+          id: act.id ? String(act.id) : `act-${Date.now()}`,
+          ticketId: act.ticket_id || t.id,
+          action: act.action,
+          description: act.description,
+          performedBy: act.user_name || 'Sistema HealthNet',
+          performedByRole: act.user_role || 'system',
+          timestamp: Number(act.created_at ? new Date(act.created_at).getTime() : Date.now()),
+        })),
+        resolutionNotes: t.resolution_notes,
+      }))
+    } catch (err) {
+      console.warn('[PatientsService] Error obteniendo tickets desde API:', err)
       return []
     }
   }
@@ -568,21 +688,9 @@ class PatientsService {
     }
   }
 
-  async clearAlerts(deviceId?: string): Promise<void> {
-    if (!isApiConfigured()) return
-    try {
-      const url = deviceId
-        ? `${AWS_CONFIG.apiEndpoint}/alerts/${deviceId}`
-        : `${AWS_CONFIG.apiEndpoint}/alerts`
-
-      const response = await fetch(url, {
-        method: 'DELETE',
-        headers: getAuthHeaders()
-      })
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
-    } catch (err) {
-      console.error('[PatientsService] Error borrando alertas:', err)
-    }
+  async clearAlerts(_deviceId?: string): Promise<void> {
+    // Inmutabilidad clínica: Las alertas son registros médicos auditables y no pueden eliminarse físicamente.
+    console.warn('[PatientsService] Inmutabilidad clínica: Las alertas médicas son permanentes y no se eliminan físicamente.')
   }
 
   /**
@@ -750,14 +858,60 @@ class PatientsService {
         const data = await response.json()
         if (Array.isArray(data)) {
           return data.map((item: any) => ({
-            time: item.time || new Date(item.recorded_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            bpm: Number(item.heart_rate || item.bpm || 0),
+            time: item.time || new Date(item.recorded_at || item.measuredAt || item.recordedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            bpm: Number(item.heart_rate || item.bpm || item.heartRate || 0),
             temp: Number(item.temperature || item.temp || 0),
           }))
         }
       }
     } catch (err) {
       console.warn(`[PatientsService] Error consultando mediciones para ${deviceId}:`, err)
+    }
+    return []
+  }
+
+  /**
+   * Consulta mediciones fisiológicas reales acumuladas de pacientes para análisis estadístico (RDS)
+   */
+  async getPhysiologicalMeasurements(range: 'hoy' | 'semana' | 'mes' = 'hoy'): Promise<Array<{
+    id?: string | number;
+    patientId?: string;
+    patientName?: string;
+    deviceId?: string;
+    heartRate: number;
+    bpm: number;
+    temperature: number;
+    temp: number;
+    time: string;
+    recordedAt: string | number;
+    isSimulated?: boolean;
+  }>> {
+    if (!isApiConfigured()) {
+      return []
+    }
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/measurements?range=${range}`, {
+        headers: getAuthHeaders(),
+      })
+      if (response.ok) {
+        const json = await response.json()
+        const list = Array.isArray(json) ? json : (json.data || json.items || [])
+        return list.map((item: any) => ({
+          id: item.id,
+          patientId: item.patientId || item.patient_id,
+          patientName: item.patientName || item.full_name,
+          deviceId: item.deviceId || item.device_id,
+          heartRate: Number(item.heartRate || item.heart_rate || item.bpm || 0),
+          bpm: Number(item.bpm || item.heart_rate || item.heartRate || 0),
+          temperature: Number(item.temperature || item.temp || 0),
+          temp: Number(item.temp || item.temperature || 0),
+          time: item.time || (item.measuredAt || item.recordedAt ? new Date(item.measuredAt || item.recordedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'),
+          recordedAt: item.measuredAt || item.recordedAt || Date.now(),
+          isSimulated: Boolean(item.isSimulated || item.is_simulated)
+        }))
+      }
+    } catch (err) {
+      console.warn('[PatientsService] Error consultando telemetría fisiológica general:', err)
     }
     return []
   }

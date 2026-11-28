@@ -1,6 +1,6 @@
 -- ══════════════════════════════════════════════════════════════════════════
 -- HEALTH NET — ESQUEMA MAESTRO CONSOLIDADO Y DEFINITIVO DE BASE DE DATOS (AWS RDS)
--- Versión: 9.0 Consolidada
+-- Versión: 9.1 Consolidada y Armonizada
 -- Motor: PostgreSQL 13, 14, 15, 16+ (Amazon RDS / Aurora PostgreSQL)
 -- ══════════════════════════════════════════════════════════════════════════
 -- Características Clave:
@@ -14,6 +14,9 @@
 -- 8. Rotación Semanal de Turnos y Asignación Territorial de Pacientes (hasta 3 enfermeros).
 -- 9. Sistema Integral de Tickets Clínicos, Bitácora Inmutable de Notas y Entregas de Turno.
 -- 10. Bitácora de Trazabilidad y Auditoría (audit_log).
+-- 11. Compatibilidad Dual de Variables: Soporta 'alert_type' / 'type', 'severity' / 'criticality',
+--     'status' / 'current_status', 'measured_at' / 'recorded_at', 'days' / 'days_of_week'.
+-- 12. Somatometría Flexible: Permite 0 o NULL en weight_kg y height_cm para altas administrativas.
 -- ══════════════════════════════════════════════════════════════════════════
 
 BEGIN;
@@ -70,7 +73,7 @@ CREATE TABLE IF NOT EXISTS users (
     role_id VARCHAR(20) NOT NULL REFERENCES roles(id) ON UPDATE CASCADE,
     email VARCHAR(120) NOT NULL UNIQUE,
     full_name VARCHAR(150) NOT NULL,
-    phone_number VARCHAR(30) NOT NULL,
+    phone_number VARCHAR(30),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     default_shift VARCHAR(20) DEFAULT 'matutino' REFERENCES facility_shift_config(id) ON UPDATE CASCADE ON DELETE SET NULL,
     suspended_at TIMESTAMP WITH TIME ZONE,
@@ -88,14 +91,15 @@ CREATE INDEX IF NOT EXISTS idx_users_suspended_at ON users (suspended_at);
 
 -- ──────────────────────────────────────────────────────────────────────
 -- 4. TABLA: patients (Expediente Clínico del Adulto Mayor)
+-- Permite somatometría en 0 o NULL para creación administrativa sin somatometría previa.
 -- ──────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS patients (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     full_name VARCHAR(150) NOT NULL,
     birth_date DATE,
     gender VARCHAR(20) CHECK (gender IN ('Hombre', 'Mujer')),
-    height_cm NUMERIC(5, 2) CHECK (height_cm IS NULL OR (height_cm > 0 AND height_cm < 280)),
-    weight_kg NUMERIC(5, 2) CHECK (weight_kg IS NULL OR (weight_kg > 0 AND weight_kg < 400)),
+    height_cm NUMERIC(5, 2) CHECK (height_cm IS NULL OR (height_cm >= 0 AND height_cm < 280)),
+    weight_kg NUMERIC(5, 2) CHECK (weight_kg IS NULL OR (weight_kg >= 0 AND weight_kg < 400)),
     room_number VARCHAR(20),
     floor VARCHAR(20),
     bed_number VARCHAR(20),
@@ -112,6 +116,17 @@ CREATE TABLE IF NOT EXISTS patients (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Asegurar actualización de constraints si la tabla ya existía previamente con > 0
+DO $$
+BEGIN
+    ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_height_cm_check;
+    ALTER TABLE patients ADD CONSTRAINT patients_height_cm_check CHECK (height_cm IS NULL OR (height_cm >= 0 AND height_cm < 280));
+    ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_weight_kg_check;
+    ALTER TABLE patients ADD CONSTRAINT patients_weight_kg_check CHECK (weight_kg IS NULL OR (weight_kg >= 0 AND weight_kg < 400));
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_patients_full_name ON patients (LOWER(full_name));
 CREATE INDEX IF NOT EXISTS idx_patients_is_active ON patients (is_active);
@@ -151,13 +166,14 @@ CREATE TABLE IF NOT EXISTS patient_thresholds (
 -- ──────────────────────────────────────────────────────────────────────
 -- 7. TABLA: clinical_measurements (Constantes Vitales y Telemetría)
 -- Preservación Histórica: Desvincular brazalete NO elimina mediciones (SET NULL).
+-- Compatibilidad: incluye measured_at y recorded_at.
 -- ──────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS clinical_measurements (
     id BIGSERIAL PRIMARY KEY,
-    patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE RESTRICT,
     device_id VARCHAR(50) REFERENCES bracelets(device_id) ON DELETE SET NULL,
-    heart_rate INT NOT NULL CHECK (heart_rate >= 0),
-    temperature NUMERIC(4, 2) NOT NULL CHECK (temperature >= 20.00 AND temperature <= 45.00),
+    heart_rate INT CHECK (heart_rate IS NULL OR heart_rate >= 0),
+    temperature NUMERIC(4, 2) CHECK (temperature IS NULL OR (temperature >= 20.00 AND temperature <= 45.00)),
     fall_detected BOOLEAN NOT NULL DEFAULT FALSE,
     emergency_pressed BOOLEAN NOT NULL DEFAULT FALSE,
     is_simulated BOOLEAN NOT NULL DEFAULT FALSE,
@@ -165,8 +181,19 @@ CREATE TABLE IF NOT EXISTS clinical_measurements (
     accel_x NUMERIC(5, 2),
     accel_y NUMERIC(5, 2),
     accel_z NUMERIC(5, 2),
-    measured_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+    measured_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Sincronizar columna recorded_at si la tabla ya existía sin ella
+DO $$
+BEGIN
+    ALTER TABLE clinical_measurements ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+    ALTER TABLE clinical_measurements ALTER COLUMN heart_rate DROP NOT NULL;
+    ALTER TABLE clinical_measurements ALTER COLUMN temperature DROP NOT NULL;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_measurements_patient_time ON clinical_measurements (patient_id, measured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_measurements_device_time ON clinical_measurements (device_id, measured_at DESC);
@@ -175,19 +202,30 @@ CREATE INDEX IF NOT EXISTS idx_measurements_simulated ON clinical_measurements (
 -- ──────────────────────────────────────────────────────────────────────
 -- 8. TABLA: nurse_shift_assignments (Programación Semanal de Turnos)
 -- Preservación Histórica: ON DELETE RESTRICT en users para proteger historial.
+-- Compatibilidad: incluye days y days_of_week.
 -- ──────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS nurse_shift_assignments (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     nurse_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     week_start_date DATE NOT NULL,
     shift_type VARCHAR(20) NOT NULL REFERENCES facility_shift_config(id) ON UPDATE CASCADE,
-    days JSONB DEFAULT '["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]'::jsonb,
+    days VARCHAR(100) DEFAULT '["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]',
+    days_of_week VARCHAR(100),
     notes TEXT,
     assigned_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_nurse_week UNIQUE (nurse_id, week_start_date)
 );
+
+DO $$
+BEGIN
+    ALTER TABLE nurse_shift_assignments ADD COLUMN IF NOT EXISTS days_of_week VARCHAR(100);
+    ALTER TABLE nurse_shift_assignments ADD COLUMN IF NOT EXISTS days VARCHAR(100);
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_nurse_shifts_nurse ON nurse_shift_assignments (nurse_id);
 CREATE INDEX IF NOT EXISTS idx_nurse_shifts_week ON nurse_shift_assignments (week_start_date DESC);
@@ -228,25 +266,47 @@ CREATE INDEX IF NOT EXISTS idx_psa_shift ON patient_shift_assignments (shift_typ
 
 -- ──────────────────────────────────────────────────────────────────────
 -- 10. TABLA: alerts (Alertas Médicas y de Dispositivo)
+-- Armonizada: Soporta 'type' & 'alert_type', 'criticality' & 'severity',
+--             'current_status' & 'status', 'acknowledged' & 'acknowledged_at' & 'resolved_at'.
 -- ──────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS alerts (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     folio VARCHAR(30),
-    patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    patient_id UUID NOT NULL REFERENCES patients(id) ON DELETE RESTRICT,
     device_id VARCHAR(50) REFERENCES bracelets(device_id) ON DELETE SET NULL,
-    type VARCHAR(40) NOT NULL,
+    type VARCHAR(40),
+    alert_type VARCHAR(40),
     origin VARCHAR(40) DEFAULT 'SENSOR',
     event_id VARCHAR(100),
     title VARCHAR(200),
-    criticality VARCHAR(20) NOT NULL DEFAULT 'MEDIA' CHECK (LOWER(criticality) IN ('baja', 'media', 'alta', 'critica')),
+    criticality VARCHAR(20) DEFAULT 'MEDIA',
+    severity VARCHAR(20) DEFAULT 'MEDIA',
     clinical_value VARCHAR(150),
     shift_type VARCHAR(20),
     message TEXT NOT NULL,
-    current_status VARCHAR(20) NOT NULL DEFAULT 'PENDIENTE' CHECK (current_status IN ('PENDIENTE', 'EN_ATENCION', 'ATENDIDA')),
+    current_status VARCHAR(20) DEFAULT 'PENDIENTE',
+    status VARCHAR(20) DEFAULT 'PENDIENTE',
     acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+    acknowledged_at TIMESTAMP WITH TIME ZONE,
+    resolved_at TIMESTAMP WITH TIME ZONE,
     assigned_nurse_id UUID REFERENCES users(id) ON DELETE SET NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Sincronizar columnas duales si la tabla ya existía
+DO $$
+BEGIN
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS alert_type VARCHAR(40);
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS type VARCHAR(40);
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS severity VARCHAR(20) DEFAULT 'MEDIA';
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS criticality VARCHAR(20) DEFAULT 'MEDIA';
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'PENDIENTE';
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS current_status VARCHAR(20) DEFAULT 'PENDIENTE';
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP WITH TIME ZONE;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_alerts_folio ON alerts (folio);
 CREATE INDEX IF NOT EXISTS idx_alerts_patient_status ON alerts (patient_id, current_status);
@@ -256,15 +316,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_event_id ON alerts(event_id) WHERE e
 
 -- ──────────────────────────────────────────────────────────────────────
 -- 11. TABLA: alert_tracking (Seguimiento Clínico de Alertas)
+-- Armonizada: Soporta 'status_changed_to' & 'status', 'action_notes' & 'notes'.
 -- ──────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS alert_tracking (
     id BIGSERIAL PRIMARY KEY,
     alert_id UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES users(id),
-    status_changed_to VARCHAR(20) NOT NULL CHECK (status_changed_to IN ('EN_ATENCION', 'ATENDIDA')),
-    action_notes TEXT NOT NULL,
+    status_changed_to VARCHAR(20),
+    status VARCHAR(20),
+    action_notes TEXT,
+    notes TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+DO $$
+BEGIN
+    ALTER TABLE alert_tracking ADD COLUMN IF NOT EXISTS status VARCHAR(20);
+    ALTER TABLE alert_tracking ADD COLUMN IF NOT EXISTS status_changed_to VARCHAR(20);
+    ALTER TABLE alert_tracking ADD COLUMN IF NOT EXISTS notes TEXT;
+    ALTER TABLE alert_tracking ADD COLUMN IF NOT EXISTS action_notes TEXT;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_alert_tracking_alert_id ON alert_tracking (alert_id);
 CREATE INDEX IF NOT EXISTS idx_alert_tracking_user_id ON alert_tracking (user_id);
@@ -346,11 +419,11 @@ CREATE INDEX IF NOT EXISTS idx_ticket_notes_ticket_id ON ticket_notes (ticket_id
 CREATE TABLE IF NOT EXISTS ticket_transfers (
     id BIGSERIAL PRIMARY KEY,
     ticket_id UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-    from_nurse_id UUID NOT NULL REFERENCES users(id),
-    from_nurse_name VARCHAR(150) NOT NULL,
-    to_nurse_id UUID NOT NULL REFERENCES users(id),
-    to_nurse_name VARCHAR(150) NOT NULL,
-    to_shift_type VARCHAR(20) NOT NULL CHECK (to_shift_type IN ('matutino', 'vespertino', 'nocturno')),
+    from_nurse_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    from_nurse_name VARCHAR(150),
+    to_nurse_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    to_nurse_name VARCHAR(150),
+    to_shift_type VARCHAR(20) CHECK (to_shift_type IS NULL OR to_shift_type IN ('matutino', 'vespertino', 'nocturno')),
     reason TEXT NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -361,7 +434,7 @@ CREATE INDEX IF NOT EXISTS idx_ticket_transfers_ticket_id ON ticket_transfers (t
 CREATE TABLE IF NOT EXISTS ticket_activity (
     id BIGSERIAL PRIMARY KEY,
     ticket_id UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-    action VARCHAR(50) NOT NULL CHECK (action IN ('CREADO', 'ASIGNADO', 'EN_PROGRESO', 'NOTA_AGREGADA', 'TRANSFERENCIA', 'COMPLETADO', 'REASIGNADO', 'ACTUALIZADO')),
+    action VARCHAR(50) NOT NULL CHECK (action IN ('CREADO', 'RECEPCION', 'ASIGNADO', 'EN_PROGRESO', 'NOTA_AGREGADA', 'TRANSFERENCIA', 'COMPLETADO', 'REASIGNADO', 'ACTUALIZADO')),
     description TEXT NOT NULL,
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     user_name VARCHAR(150),
@@ -453,29 +526,74 @@ INSERT INTO users (id, role_id, email, full_name, phone_number, is_active, defau
 ON CONFLICT (email) DO NOTHING;
 
 -- ──────────────────────────────────────────────────────────────────────
--- PROTECCIÓN DE ALERTAS Y TICKETS DE EMERGENCIA (INMUTABILIDAD CLÍNICA)
+-- POLÍTICA DE INMUTABILIDAD ESTRICTA Y CERO BORRADOS FÍSICOS
 -- ──────────────────────────────────────────────────────────────────────
-CREATE OR REPLACE FUNCTION trg_protect_emergency_alerts()
+CREATE OR REPLACE FUNCTION trg_block_clinical_deletions()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF (TG_TABLE_NAME = 'alerts' AND (OLD.origin = 'EMERGENCY_BUTTON' OR OLD.type = 'emergency_button')) OR
-       (TG_TABLE_NAME = 'tickets' AND (OLD.origin = 'EMERGENCY_BUTTON' OR OLD.alert_type = 'emergency_button')) THEN
-        RAISE EXCEPTION 'Regla de Integridad Clínica: Las alertas y tickets originados por el Botón de Emergencia PBS-33B son inmutables y no pueden eliminarse del registro asistencial.';
-    END IF;
-    RETURN OLD;
+    RAISE EXCEPTION 'Regla de Cumplimiento Clínico HealthNet (Inmutabilidad Estricta): La entidad [%] es inmutable y no puede eliminarse físicamente de la base de datos. Para pacientes use archivo asistencial (is_archived=true); para personal use suspensión (is_active=false); para tickets y alertas use cierre o cancelación asistencial con bitácora.', TG_TABLE_NAME;
+    RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS trg_prevent_delete_emergency_alerts ON alerts;
-CREATE TRIGGER trg_prevent_delete_emergency_alerts
-    BEFORE DELETE ON alerts
-    FOR EACH ROW
-    EXECUTE FUNCTION trg_protect_emergency_alerts();
-
-DROP TRIGGER IF EXISTS trg_prevent_delete_emergency_tickets ON tickets;
-CREATE TRIGGER trg_prevent_delete_emergency_tickets
+DROP TRIGGER IF EXISTS trg_prevent_delete_tickets ON tickets;
+CREATE TRIGGER trg_prevent_delete_tickets
     BEFORE DELETE ON tickets
     FOR EACH ROW
-    EXECUTE FUNCTION trg_protect_emergency_alerts();
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_alerts ON alerts;
+CREATE TRIGGER trg_prevent_delete_alerts
+    BEFORE DELETE ON alerts
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_patients ON patients;
+CREATE TRIGGER trg_prevent_delete_patients
+    BEFORE DELETE ON patients
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_users ON users;
+CREATE TRIGGER trg_prevent_delete_users
+    BEFORE DELETE ON users
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_measurements ON clinical_measurements;
+CREATE TRIGGER trg_prevent_delete_measurements
+    BEFORE DELETE ON clinical_measurements
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_audit ON audit_log;
+CREATE TRIGGER trg_prevent_delete_audit
+    BEFORE DELETE ON audit_log
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_bracelets ON bracelets;
+CREATE TRIGGER trg_prevent_delete_bracelets
+    BEFORE DELETE ON bracelets
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_patient_shifts ON patient_shift_assignments;
+CREATE TRIGGER trg_prevent_delete_patient_shifts
+    BEFORE DELETE ON patient_shift_assignments
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_nurse_shifts ON nurse_shift_assignments;
+CREATE TRIGGER trg_prevent_delete_nurse_shifts
+    BEFORE DELETE ON nurse_shift_assignments
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
+
+DROP TRIGGER IF EXISTS trg_prevent_delete_facility_shifts ON facility_shift_config;
+CREATE TRIGGER trg_prevent_delete_facility_shifts
+    BEFORE DELETE ON facility_shift_config
+    FOR EACH ROW
+    EXECUTE FUNCTION trg_block_clinical_deletions();
 
 COMMIT;

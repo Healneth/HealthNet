@@ -71,11 +71,39 @@ USER_RESET_ID=$(setup_proxy_resource ${USER_ITEM_ID} "reset-password" "/users/{i
 # 10. Recurso /audit-logs
 AUDIT_ID=$(setup_proxy_resource ${ROOT_ID} "audit-logs" "/audit-logs")
 
-# 11. Otorgar permisos a API Gateway para invocar la función Lambda
+# 11. Recurso /alerts y subrutas
+ALERTS_ID=$(setup_proxy_resource ${ROOT_ID} "alerts" "/alerts")
+ALERT_ITEM_ID=$(setup_proxy_resource ${ALERTS_ID} "{alertId}" "/alerts/{alertId}")
+ACK_ID=$(setup_proxy_resource ${ALERT_ITEM_ID} "acknowledge" "/alerts/{alertId}/acknowledge")
+
+# 12. Recurso /tickets y subrutas
+TICKETS_ID=$(setup_proxy_resource ${ROOT_ID} "tickets" "/tickets")
+TICKET_ITEM_ID=$(setup_proxy_resource ${TICKETS_ID} "{ticketId}" "/tickets/{ticketId}")
+TICKET_NOTES_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "notes" "/tickets/{ticketId}/notes")
+TICKET_STATUS_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "status" "/tickets/{ticketId}/status")
+TICKET_TRANSFER_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "transfer" "/tickets/{ticketId}/transfer")
+
+# 13. Turnos y Asignaciones
+F_SHIFTS_ID=$(setup_proxy_resource ${ROOT_ID} "facility-shifts" "/facility-shifts")
+N_SHIFTS_ID=$(setup_proxy_resource ${ROOT_ID} "nurse-shifts" "/nurse-shifts")
+N_SHIFT_ITEM_ID=$(setup_proxy_resource ${N_SHIFTS_ID} "{id}" "/nurse-shifts/{id}")
+PSA_ID=$(setup_proxy_resource ${ROOT_ID} "patient-shift-assignments" "/patient-shift-assignments")
+PSA_ITEM_ID=$(setup_proxy_resource ${PSA_ID} "{id}" "/patient-shift-assignments/{id}")
+PSA_WITHDRAW_ID=$(setup_proxy_resource ${PSA_ITEM_ID} "withdraw" "/patient-shift-assignments/{id}/withdraw")
+
+# 14. Mediciones y Métricas
+MEASUREMENTS_ID=$(setup_proxy_resource ${ROOT_ID} "measurements" "/measurements")
+DASHBOARD_ID=$(setup_proxy_resource ${ROOT_ID} "dashboard" "/dashboard")
+DASHBOARD_METRICS_ID=$(setup_proxy_resource ${DASHBOARD_ID} "metrics" "/dashboard/metrics")
+
+# 15. Recurso Proxy Codicioso {proxy+} en Raíz (Garantiza que cualquier ruta nueva sea atendida por Lambda)
+PROXY_ID=$(setup_proxy_resource ${ROOT_ID} "{proxy+}" "/{proxy+}")
+
+# 16. Otorgar permisos a API Gateway para invocar la función Lambda
 echo "Actualizando permisos de invocación para la función Lambda..."
 aws lambda add-permission --function-name ${LAMBDA_NAME} --statement-id apigateway-invoke-permission-all --action lambda:InvokeFunction --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*/*/*" 2>/dev/null || true
 
-# 12. Desplegar en el stage 'prod'
+# 17. Desplegar en el stage 'prod'
 echo "Desplegando cambios en el stage 'prod'..."
 aws apigateway create-deployment --rest-api-id ${API_ID} --stage-name prod --region ${REGION}
 
