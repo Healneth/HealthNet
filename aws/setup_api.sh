@@ -103,7 +103,27 @@ PROXY_ID=$(setup_proxy_resource ${ROOT_ID} "{proxy+}" "/{proxy+}")
 echo "Actualizando permisos de invocación para la función Lambda..."
 aws lambda add-permission --function-name ${LAMBDA_NAME} --statement-id apigateway-invoke-permission-all --action lambda:InvokeFunction --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*/*/*" 2>/dev/null || true
 
-# 17. Desplegar en el stage 'prod'
+# 17. Configurar Gateway Responses con cabeceras CORS para DEFAULT_4XX y DEFAULT_5XX
+echo "Configurando Gateway Responses con CORS para DEFAULT_4XX y DEFAULT_5XX..."
+CORS_ORIGIN="'*'"
+CORS_HEADERS="'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Id,X-User-Email,x-user-role,x-user-id,x-user-email,Accept,Origin,X-Requested-With'"
+CORS_METHODS="'OPTIONS,GET,POST,PUT,PATCH,DELETE'"
+
+aws apigateway put-gateway-response \
+  --rest-api-id "${API_ID}" \
+  --response-type DEFAULT_4XX \
+  --status-code 400 \
+  --response-parameters "{\"gatewayresponse.header.Access-Control-Allow-Origin\":\"${CORS_ORIGIN}\",\"gatewayresponse.header.Access-Control-Allow-Headers\":\"${CORS_HEADERS}\",\"gatewayresponse.header.Access-Control-Allow-Methods\":\"${CORS_METHODS}\"}" \
+  --region "${REGION}" 2>/dev/null || true
+
+aws apigateway put-gateway-response \
+  --rest-api-id "${API_ID}" \
+  --response-type DEFAULT_5XX \
+  --status-code 500 \
+  --response-parameters "{\"gatewayresponse.header.Access-Control-Allow-Origin\":\"${CORS_ORIGIN}\",\"gatewayresponse.header.Access-Control-Allow-Headers\":\"${CORS_HEADERS}\",\"gatewayresponse.header.Access-Control-Allow-Methods\":\"${CORS_METHODS}\"}" \
+  --region "${REGION}" 2>/dev/null || true
+
+# 18. Desplegar en el stage 'prod'
 echo "Desplegando cambios en el stage 'prod'..."
 aws apigateway create-deployment --rest-api-id ${API_ID} --stage-name prod --region ${REGION}
 

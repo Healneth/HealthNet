@@ -285,6 +285,18 @@ Resources:
                   - iot:Publish
                   - iot:Receive
                 Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminSetUserPassword
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminRemoveUserFromGroup
+                  - cognito-idp:AdminDisableUser
+                  - cognito-idp:AdminEnableUser
+                  - cognito-idp:AdminResetUserPassword
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:ListUsers
+                Resource: !GetAtt HealthNetCognitoUserPool.Arn
 
   # ─────────────────────────────────────────────────────────────
   # 6. AWS LAMBDA FUNCTION (PATIENTS API)

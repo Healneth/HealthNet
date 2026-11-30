@@ -1,6 +1,6 @@
 -- ══════════════════════════════════════════════════════════════════════════
 -- HEALTH NET — ESQUEMA MAESTRO CONSOLIDADO Y DEFINITIVO DE BASE DE DATOS (AWS RDS)
--- Versión: 9.1 Consolidada y Armonizada
+-- Versión: 10.0 Consolidada, Armonizada y Resiliente (Sincronización Dual Bidireccional)
 -- Motor: PostgreSQL 13, 14, 15, 16+ (Amazon RDS / Aurora PostgreSQL)
 -- ══════════════════════════════════════════════════════════════════════════
 -- Características Clave:
@@ -513,6 +513,146 @@ CREATE TRIGGER trg_tickets_updated_at
     BEFORE UPDATE ON tickets
     FOR EACH ROW
     EXECUTE FUNCTION update_timestamp_column();
+
+-- ──────────────────────────────────────────────────────────────────────
+-- TRIGGERS DE SINCRONIZACIÓN DUAL BIDIRECCIONAL (Garantía de Compatibilidad Total)
+-- ──────────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION sync_alerts_dual_columns()
+RETURNS TRIGGER AS 
+BEGIN
+    -- Sincronizar status <-> current_status
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IS NOT NULL AND NEW.current_status IS NULL THEN
+            NEW.current_status := NEW.status;
+        ELSIF NEW.current_status IS NOT NULL AND NEW.status IS NULL THEN
+            NEW.status := NEW.current_status;
+        ELSIF NEW.status IS NOT NULL AND NEW.current_status IS NOT NULL THEN
+            NEW.current_status := NEW.status;
+        END IF;
+
+        IF NEW.alert_type IS NOT NULL AND NEW.type IS NULL THEN
+            NEW.type := NEW.alert_type;
+        ELSIF NEW.type IS NOT NULL AND NEW.alert_type IS NULL THEN
+            NEW.alert_type := NEW.type;
+        ELSIF NEW.alert_type IS NOT NULL AND NEW.type IS NOT NULL THEN
+            NEW.type := NEW.alert_type;
+        END IF;
+
+        IF NEW.severity IS NOT NULL AND NEW.criticality IS NULL THEN
+            NEW.criticality := NEW.severity;
+        ELSIF NEW.criticality IS NOT NULL AND NEW.severity IS NULL THEN
+            NEW.severity := NEW.criticality;
+        ELSIF NEW.severity IS NOT NULL AND NEW.criticality IS NOT NULL THEN
+            NEW.criticality := NEW.severity;
+        END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF NEW.status IS DISTINCT FROM OLD.status THEN
+            NEW.current_status := NEW.status;
+        ELSIF NEW.current_status IS DISTINCT FROM OLD.current_status THEN
+            NEW.status := NEW.current_status;
+        END IF;
+
+        IF NEW.alert_type IS DISTINCT FROM OLD.alert_type THEN
+            NEW.type := NEW.alert_type;
+        ELSIF NEW.type IS DISTINCT FROM OLD.type THEN
+            NEW.alert_type := NEW.type;
+        END IF;
+
+        IF NEW.severity IS DISTINCT FROM OLD.severity THEN
+            NEW.criticality := NEW.severity;
+        ELSIF NEW.criticality IS DISTINCT FROM OLD.criticality THEN
+            NEW.severity := NEW.criticality;
+        END IF;
+    END IF;
+
+    -- Sincronizar acknowledged y timestamps de resolución
+    IF NEW.status IN ('EN_PROCESO', 'EN_ATENCION', 'ATENDIDA', 'RESUELTA') OR NEW.current_status IN ('EN_PROCESO', 'EN_ATENCION', 'ATENDIDA', 'RESUELTA') THEN
+        NEW.acknowledged := TRUE;
+        IF NEW.acknowledged_at IS NULL THEN
+            NEW.acknowledged_at := CURRENT_TIMESTAMP;
+        END IF;
+    END IF;
+
+    IF NEW.status IN ('ATENDIDA', 'RESUELTA') OR NEW.current_status IN ('ATENDIDA', 'RESUELTA') THEN
+        IF NEW.resolved_at IS NULL THEN
+            NEW.resolved_at := CURRENT_TIMESTAMP;
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_alerts_dual ON alerts;
+CREATE TRIGGER trg_sync_alerts_dual
+    BEFORE INSERT OR UPDATE ON alerts
+    FOR EACH ROW
+    EXECUTE FUNCTION sync_alerts_dual_columns();
+
+-- Sincronización dual para alert_tracking
+CREATE OR REPLACE FUNCTION sync_alert_tracking_dual_columns()
+RETURNS TRIGGER AS 
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IS NOT NULL AND NEW.status_changed_to IS NULL THEN
+            NEW.status_changed_to := NEW.status;
+        ELSIF NEW.status_changed_to IS NOT NULL AND NEW.status IS NULL THEN
+            NEW.status := NEW.status_changed_to;
+        END IF;
+
+        IF NEW.notes IS NOT NULL AND NEW.action_notes IS NULL THEN
+            NEW.action_notes := NEW.notes;
+        ELSIF NEW.action_notes IS NOT NULL AND NEW.notes IS NULL THEN
+            NEW.notes := NEW.action_notes;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_alert_tracking_dual ON alert_tracking;
+CREATE TRIGGER trg_sync_alert_tracking_dual
+    BEFORE INSERT ON alert_tracking
+    FOR EACH ROW
+    EXECUTE FUNCTION sync_alert_tracking_dual_columns();
+
+-- Sincronización dual para clinical_measurements
+CREATE OR REPLACE FUNCTION sync_measurements_dual_columns()
+RETURNS TRIGGER AS 
+BEGIN
+    IF NEW.measured_at IS NOT NULL AND NEW.recorded_at IS NULL THEN
+        NEW.recorded_at := NEW.measured_at;
+    ELSIF NEW.recorded_at IS NOT NULL AND NEW.measured_at IS NULL THEN
+        NEW.measured_at := NEW.recorded_at;
+    END IF;
+    RETURN NEW;
+END;
+ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_measurements_dual ON clinical_measurements;
+CREATE TRIGGER trg_sync_measurements_dual
+    BEFORE INSERT ON clinical_measurements
+    FOR EACH ROW
+    EXECUTE FUNCTION sync_measurements_dual_columns();
+
+-- Sincronización dual para nurse_shift_assignments
+CREATE OR REPLACE FUNCTION sync_nurse_shifts_dual_columns()
+RETURNS TRIGGER AS 
+BEGIN
+    IF NEW.days IS NOT NULL AND NEW.days_of_week IS NULL THEN
+        NEW.days_of_week := NEW.days;
+    ELSIF NEW.days_of_week IS NOT NULL AND NEW.days IS NULL THEN
+        NEW.days := NEW.days_of_week;
+    END IF;
+    RETURN NEW;
+END;
+ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_nurse_shifts_dual ON nurse_shift_assignments;
+CREATE TRIGGER trg_sync_nurse_shifts_dual
+    BEFORE INSERT OR UPDATE ON nurse_shift_assignments
+    FOR EACH ROW
+    EXECUTE FUNCTION sync_nurse_shifts_dual_columns();
 
 -- ──────────────────────────────────────────────────────────────────────
 -- DATOS SEMILLA INICIALES

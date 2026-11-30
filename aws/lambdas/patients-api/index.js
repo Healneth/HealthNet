@@ -1,52 +1,20 @@
 /**
  * AWS Lambda Handler: healthnet-patients-api (index.js)
- * Versión 10.0 Consolidada, Armonizada y Completa
+ * Versión 10.1 Consolidada, Resiliente y Armonizada
  * (PostgreSQL RDS + AWS Cognito + Amazon SES + Amazon SNS)
  *
- * Módulos Integrados y 100% Cubiertos:
- * 1. PACIENTES (/patients):
- *    - GET /patients (listado con soporte includeArchived)
- *    - POST /patients (alta de paciente por admin o actualización por enfermero/admin)
- *    - PUT/PATCH /patients/:id (actualización)
- *    - PUT /patients/:id/archive (archivo asistencial lógico)
- *    - PUT /patients/:id/unarchive (reactivación asistencial)
- *    - DELETE /patients/:id (archivo lógico para cumplimiento clínico)
- * 2. ALERTAS (/alerts):
- *    - GET /alerts (historial de alertas con compatibilidad dual)
- *    - POST /alerts (creación de alertas + sincronización con tickets)
- *    - POST /alerts/emergency (evento directo de botón físico o simulado PBS-33B)
- *    - PUT /alerts/:id/acknowledge (reconocimiento clínico)
- *    - PUT/PATCH /alerts/:id (cambio de estado / resolución)
- * 3. TICKETS OPERATIVOS (/tickets):
- *    - GET /tickets (tickets completos con notas, transferencias y bitácora)
- *    - POST /tickets/:id/notes (notas clínicas inmutables)
- *    - PUT /tickets/:id/status (cambio de estado y resolución)
- *    - POST /tickets/:id/transfer (transferencia entre enfermeros de turno)
- * 4. USUARIOS Y PERSONAL (/users):
- *    - GET /users (listado con roles y estado)
- *    - POST /users (alta en Cognito + PostgreSQL)
- *    - PUT /users/:id/status (suspensión / reactivación)
- *    - POST /users/:id/reset-password (restablecimiento de contraseña)
- *    - DELETE /users/:id (suspensión asistencial)
- * 5. MEDICIONES Y TELEMETRÍA (/measurements):
- *    - GET /measurements (telemetría con filtros por deviceId y rangos hoy/semana/mes)
- *    - POST /measurements (ingesta de telemetría de signos vitales)
- * 6. HORARIOS INSTITUCIONALES (/facility-shifts):
- *    - GET /facility-shifts (horarios institucionales)
- *    - PUT /facility-shifts (actualización individual o por lote)
- * 7. TURNOS DE ENFERMERÍA (/nurse-shifts):
- *    - GET /nurse-shifts (programación semanal)
- *    - POST /nurse-shifts (asignación o actualización de turno)
- *    - DELETE /nurse-shifts/:id (cancelación / baja de turno)
- * 8. ASIGNACIÓN TERRITORIAL (/patient-shift-assignments):
- *    - GET /patient-shift-assignments (cobertura por turno y enfermero)
- *    - POST /patient-shift-assignments (asignación territorial de paciente)
- *    - PUT /patient-shift-assignments/:id/withdraw (retiro formal de asignación)
- * 9. BITÁCORA DE AUDITORÍA (/audit-logs):
- *    - GET /audit-logs (registros inmutables de auditoría)
- *    - POST /audit-logs (registro de evento del sistema)
- * 10. MÉTRICAS DEL TABLERO (/dashboard/metrics):
- *    - GET /dashboard/metrics (conteo de pacientes, alertas, tickets y brazaletes)
+ * Mejoras de Resiliencia v10.1:
+ * - withTimeout() defensivo (3.5s) en todas las llamadas de AWS SDK (Cognito, SNS, SES)
+ *   para garantizar que la Lambda nunca exceda el timeout de 29s de API Gateway (Evita 504 Gateway Timeout).
+ * - ensureSchemaCompatibility() autosanador ejecutado al conectar a PostgreSQL para garantizar que existan
+ *   columnas duales (status/current_status, alert_type/type, severity/criticality, acknowledged, etc.)
+ *   y relajar las restricciones de somatometría (>=0 o NULL).
+ * - getTableColumns() e inspectores dinámicos para SELECT, INSERT y UPDATE en alerts y alert_tracking,
+ *   garantizando que ninguna consulta SQL falle con "column does not exist" (Evita 500 Internal Server Error).
+ * - CORS completo incluyendo cabeceras personalizadas en minúsculas y mayúsculas.
+ * - Manejo robusto de somatometría en parseSomatometry() para soportar valores vacíos, nulos o no numéricos.
+ * - Trazabilidad y auditoría completa en audit_log y ticket_activity.
+ * - Inmutabilidad clínica estricta: borrado lógico / archivo asistencial.
  */
 
 const { Pool } = require('pg');
@@ -107,7 +75,7 @@ const pool = new Pool({
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Id,X-User-Email,x-user-role,x-user-id,x-user-email',
+  'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Id,X-User-Email,x-user-role,x-user-id,x-user-email,Accept,Origin,X-Requested-With',
   'Access-Control-Allow-Methods': 'OPTIONS,GET,POST,PUT,PATCH,DELETE',
   'Content-Type': 'application/json',
 };
@@ -164,6 +132,160 @@ function response(statusCode, payload) {
 }
 
 /**
+ * Ejecuta una promesa con un timeout estricto.
+ * Si la promesa no resuelve dentro del límite de tiempo (ms), se rechaza con un Error informativo.
+ * Esto evita bloqueos de llamadas de red (e.g. Cognito en VPC privada) y previene errores 504 en API Gateway.
+ */
+function withTimeout(promise, ms = 3500, errorMsg = 'Operación remota excedió el tiempo límite.') {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(errorMsg)), ms);
+  });
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    timeoutPromise,
+  ]);
+}
+
+/**
+ * Caché en memoria para columnas de tablas detectadas.
+ */
+const tableColumnsCache = {};
+
+/**
+ * Inspecciona las columnas reales de una tabla en PostgreSQL.
+ */
+async function getTableColumns(db, tableName) {
+  const key = tableName.toLowerCase();
+  if (tableColumnsCache[key]) {
+    return tableColumnsCache[key];
+  }
+  try {
+    const res = await db.query(
+      'SELECT column_name FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1;',
+      [key]
+    );
+    const set = new Set(res.rows.map((r) => r.column_name.toLowerCase()));
+    if (set.size > 0) {
+      tableColumnsCache[key] = set;
+    }
+    return set;
+  } catch (err) {
+    console.warn(`[getTableColumns] Advertencia al inspeccionar ${key}:`, err.message);
+    return new Set();
+  }
+}
+
+/**
+ * Autosanación idempotente del esquema de base de datos.
+ * Se ejecuta una sola vez por ciclo de vida del contenedor Lambda.
+ */
+let isSchemaEnsured = false;
+async function ensureSchemaCompatibility(db) {
+  if (isSchemaEnsured) return;
+  try {
+    await db.query(`
+      DO $$
+      BEGIN
+        -- 1. Tablas y columnas duales de alerts
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'alerts') THEN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'status') THEN
+            ALTER TABLE alerts ADD COLUMN status VARCHAR(50) DEFAULT 'PENDIENTE';
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'current_status') THEN
+            ALTER TABLE alerts ADD COLUMN current_status VARCHAR(50) DEFAULT 'PENDIENTE';
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'alert_type') THEN
+            ALTER TABLE alerts ADD COLUMN alert_type VARCHAR(50);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'type') THEN
+            ALTER TABLE alerts ADD COLUMN type VARCHAR(50);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'severity') THEN
+            ALTER TABLE alerts ADD COLUMN severity VARCHAR(30) DEFAULT 'MEDIA';
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'criticality') THEN
+            ALTER TABLE alerts ADD COLUMN criticality VARCHAR(30) DEFAULT 'MEDIA';
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'acknowledged') THEN
+            ALTER TABLE alerts ADD COLUMN acknowledged BOOLEAN DEFAULT FALSE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'acknowledged_at') THEN
+            ALTER TABLE alerts ADD COLUMN acknowledged_at TIMESTAMP WITH TIME ZONE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'resolved_at') THEN
+            ALTER TABLE alerts ADD COLUMN resolved_at TIMESTAMP WITH TIME ZONE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'assigned_nurse_id') THEN
+            ALTER TABLE alerts ADD COLUMN assigned_nurse_id UUID;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'clinical_value') THEN
+            ALTER TABLE alerts ADD COLUMN clinical_value VARCHAR(150);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'shift_type') THEN
+            ALTER TABLE alerts ADD COLUMN shift_type VARCHAR(20);
+          END IF;
+        END IF;
+
+        -- 2. Tabla alert_tracking
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'alert_tracking') THEN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alert_tracking' AND column_name = 'status') THEN
+            ALTER TABLE alert_tracking ADD COLUMN status VARCHAR(50);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alert_tracking' AND column_name = 'status_changed_to') THEN
+            ALTER TABLE alert_tracking ADD COLUMN status_changed_to VARCHAR(50);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alert_tracking' AND column_name = 'notes') THEN
+            ALTER TABLE alert_tracking ADD COLUMN notes TEXT;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'alert_tracking' AND column_name = 'action_notes') THEN
+            ALTER TABLE alert_tracking ADD COLUMN action_notes TEXT;
+          END IF;
+        END IF;
+
+        -- 3. Tabla clinical_measurements
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'clinical_measurements') THEN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'clinical_measurements' AND column_name = 'measured_at') THEN
+            ALTER TABLE clinical_measurements ADD COLUMN measured_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'clinical_measurements' AND column_name = 'recorded_at') THEN
+            ALTER TABLE clinical_measurements ADD COLUMN recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+          END IF;
+        END IF;
+
+        -- 4. Tabla nurse_shift_assignments
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'nurse_shift_assignments') THEN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'nurse_shift_assignments' AND column_name = 'days') THEN
+            ALTER TABLE nurse_shift_assignments ADD COLUMN days VARCHAR(100) DEFAULT '["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]';
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'nurse_shift_assignments' AND column_name = 'days_of_week') THEN
+            ALTER TABLE nurse_shift_assignments ADD COLUMN days_of_week VARCHAR(100);
+          END IF;
+        END IF;
+
+        -- 5. Tabla patient_shift_assignments
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'patient_shift_assignments') THEN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'patient_shift_assignments' AND column_name = 'patient_uuid') THEN
+            ALTER TABLE patient_shift_assignments ADD COLUMN patient_uuid UUID;
+          END IF;
+        END IF;
+
+        -- 6. Constraints de pacientes para somatometría (permite 0 o NULL)
+        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'patients') THEN
+          ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_height_cm_check;
+          ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_weight_kg_check;
+          ALTER TABLE patients ADD CONSTRAINT patients_height_cm_check CHECK (height_cm IS NULL OR (height_cm >= 0 AND height_cm < 280));
+          ALTER TABLE patients ADD CONSTRAINT patients_weight_kg_check CHECK (weight_kg IS NULL OR (weight_kg >= 0 AND weight_kg < 400));
+        END IF;
+      END $$;
+    `);
+    isSchemaEnsured = true;
+  } catch (err) {
+    console.warn('[ensureSchemaCompatibility] Error defensivo al verificar esquema:', err.message);
+  }
+}
+
+/**
  * Resuelve el UUID del paciente dado cualquier identificador (UUID, deviceId o nombre).
  */
 async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
@@ -187,6 +309,230 @@ async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
     }
   }
   return null;
+}
+
+/**
+ * Inserta un registro de alerta de forma segura y dinámica,
+ * verificando exactamente cuáles columnas existen en la tabla alerts.
+ */
+async function insertAlertSafe(db, {
+  folio,
+  eventId = null,
+  patientId,
+  deviceId = null,
+  type = 'EMERGENCY_BUTTON',
+  title = 'Alerta Clínica',
+  severity = 'MEDIA',
+  shiftType = 'matutino',
+  message = 'Evento detectado',
+  status = 'PENDIENTE',
+  nurseId = null,
+  clinicalValue = null,
+}) {
+  const cols = await getTableColumns(db, 'alerts');
+  const colNames = ['folio', 'patient_id', 'message'];
+  const values = [folio, patientId, message];
+  const placeholders = ['$1', '$2', '$3'];
+
+  function addField(name, val) {
+    if (cols.has(name.toLowerCase()) && val !== undefined && val !== null) {
+      colNames.push(name);
+      values.push(val);
+      placeholders.push(`$${values.length}`);
+    }
+  }
+
+  addField('event_id', eventId);
+  addField('device_id', deviceId);
+  addField('type', type);
+  addField('alert_type', type);
+  addField('title', title);
+  addField('criticality', severity);
+  addField('severity', severity);
+  addField('shift_type', shiftType);
+  addField('status', status);
+  addField('current_status', status);
+  addField('assigned_nurse_id', nurseId);
+  addField('clinical_value', clinicalValue);
+
+  const conflictClause = cols.has('event_id') && eventId
+    ? 'ON CONFLICT (event_id) WHERE event_id IS NOT NULL DO NOTHING'
+    : '';
+
+  const sql = `
+    INSERT INTO alerts (${colNames.join(', ')})
+    VALUES (${placeholders.join(', ')})
+    ${conflictClause}
+    RETURNING *;
+  `;
+
+  const res = await db.query(sql, values);
+  return res.rows[0] || null;
+}
+
+/**
+ * Actualiza el estado de una alerta de forma segura y dinámica,
+ * sincronizando alert_tracking si existe.
+ */
+async function updateAlertSafe(db, identifier, newStatus, isAcknowledged = false, notes = null, userId = null) {
+  const cols = await getTableColumns(db, 'alerts');
+  const setParts = [];
+  const values = [];
+
+  if (cols.has('status')) {
+    values.push(newStatus);
+    setParts.push(`status = $${values.length}`);
+  }
+  if (cols.has('current_status')) {
+    values.push(newStatus);
+    setParts.push(`current_status = $${values.length}`);
+  }
+  if (cols.has('acknowledged') && isAcknowledged) {
+    setParts.push('acknowledged = TRUE');
+  }
+  if (cols.has('acknowledged_at') && isAcknowledged) {
+    setParts.push('acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP)');
+  }
+  if (cols.has('resolved_at') && ['ATENDIDA', 'RESUELTA', 'COMPLETADO'].includes(newStatus)) {
+    setParts.push('resolved_at = CURRENT_TIMESTAMP');
+  }
+
+  if (setParts.length === 0) {
+    return null;
+  }
+
+  values.push(identifier.toString());
+  const idPlaceholder = `$${values.length}`;
+  const sql = `
+    UPDATE alerts SET ${setParts.join(', ')}
+    WHERE id::text = ${idPlaceholder} OR folio = ${idPlaceholder}
+    RETURNING *;
+  `;
+
+  const res = await db.query(sql, values);
+  const alertRecord = res.rows[0] || null;
+
+  if (alertRecord && userId) {
+    try {
+      const tCols = await getTableColumns(db, 'alert_tracking');
+      if (tCols.size > 0) {
+        const tColNames = ['alert_id', 'user_id'];
+        const tValues = [alertRecord.id, userId];
+        const tPlaceholders = ['$1', '$2'];
+
+        function addTrackField(name, val) {
+          if (tCols.has(name.toLowerCase()) && val !== undefined && val !== null) {
+            tColNames.push(name);
+            tValues.push(val);
+            tPlaceholders.push(`$${tValues.length}`);
+          }
+        }
+
+        addTrackField('status', newStatus);
+        addTrackField('status_changed_to', newStatus);
+        addTrackField('notes', notes || `Estado actualizado a ${newStatus}`);
+        addTrackField('action_notes', notes || `Estado actualizado a ${newStatus}`);
+
+        await db.query(`
+          INSERT INTO alert_tracking (${tColNames.join(', ')})
+          VALUES (${tPlaceholders.join(', ')});
+        `, tValues);
+      }
+    } catch (trackErr) {
+      console.warn('[updateAlertSafe] Error en alert_tracking:', trackErr.message);
+    }
+  }
+
+  return alertRecord;
+}
+
+/**
+ * Consulta la lista de alertas generando la consulta SQL de forma adaptativa
+ * según las columnas existentes en la tabla alerts.
+ */
+async function getAlertsList(db) {
+  const cols = await getTableColumns(db, 'alerts');
+  const hasStatus = cols.has('status');
+  const hasCurrentStatus = cols.has('current_status');
+  const hasType = cols.has('type');
+  const hasAlertType = cols.has('alert_type');
+  const hasSev = cols.has('severity');
+  const hasCrit = cols.has('criticality');
+  const hasAck = cols.has('acknowledged');
+  const hasAckAt = cols.has('acknowledged_at');
+  const hasResAt = cols.has('resolved_at');
+
+  let statusSelect = "'PENDIENTE' AS status, 'PENDIENTE' AS current_status";
+  if (hasStatus && hasCurrentStatus) {
+    statusSelect = 'COALESCE(a.status, a.current_status) AS status, COALESCE(a.current_status, a.status) AS current_status';
+  } else if (hasStatus) {
+    statusSelect = 'a.status AS status, a.status AS current_status';
+  } else if (hasCurrentStatus) {
+    statusSelect = 'a.current_status AS status, a.current_status AS current_status';
+  }
+
+  let typeSelect = "'VITAL_SIGN' AS type, 'VITAL_SIGN' AS alert_type";
+  if (hasType && hasAlertType) {
+    typeSelect = 'COALESCE(a.type, a.alert_type) AS type, COALESCE(a.alert_type, a.type) AS alert_type';
+  } else if (hasType) {
+    typeSelect = 'a.type AS type, a.type AS alert_type';
+  } else if (hasAlertType) {
+    typeSelect = 'a.alert_type AS type, a.alert_type AS alert_type';
+  }
+
+  let sevSelect = "'MEDIA' AS severity, 'MEDIA' AS criticality";
+  if (hasSev && hasCrit) {
+    sevSelect = 'COALESCE(a.severity, a.criticality) AS severity, COALESCE(a.criticality, a.severity) AS criticality';
+  } else if (hasSev) {
+    sevSelect = 'a.severity AS severity, a.severity AS criticality';
+  } else if (hasCrit) {
+    sevSelect = 'a.criticality AS severity, a.criticality AS criticality';
+  }
+
+  let ackSelect = 'FALSE AS acknowledged';
+  if (hasAck && hasAckAt) {
+    ackSelect = 'COALESCE(a.acknowledged, a.acknowledged_at IS NOT NULL) AS acknowledged';
+  } else if (hasAck) {
+    ackSelect = 'COALESCE(a.acknowledged, FALSE) AS acknowledged';
+  } else if (hasAckAt) {
+    ackSelect = '(a.acknowledged_at IS NOT NULL) AS acknowledged';
+  }
+
+  const ackAtSelect = hasAckAt ? 'a.acknowledged_at' : 'NULL AS acknowledged_at';
+  const resAtSelect = hasResAt ? 'a.resolved_at' : 'NULL AS resolved_at';
+
+  const sql = `
+    SELECT
+      a.id,
+      a.folio,
+      a.event_id,
+      a.patient_id,
+      a.device_id,
+      ${typeSelect},
+      a.title,
+      ${sevSelect},
+      a.clinical_value,
+      a.shift_type,
+      a.message,
+      ${statusSelect},
+      a.created_at,
+      ${ackSelect},
+      ${ackAtSelect},
+      ${resAtSelect},
+      p.full_name AS patient_name,
+      p.room_number,
+      p.floor,
+      COALESCE(a.assigned_nurse_id, p.assigned_nurse_id) AS assigned_nurse_id,
+      u.full_name AS assigned_nurse_name,
+      u.full_name AS assigned_to
+    FROM alerts a
+    LEFT JOIN patients p ON a.patient_id = p.id
+    LEFT JOIN users u ON COALESCE(a.assigned_nurse_id, p.assigned_nurse_id) = u.id
+    ORDER BY a.created_at DESC
+    LIMIT 200;
+  `;
+  const res = await db.query(sql);
+  return res.rows;
 }
 
 /**
@@ -250,20 +596,21 @@ async function processEmergencyEvent(db, payload) {
   const alertTitle = payload.title || 'EMERGENCIA: Botón de Pánico Activado';
   const alertMsg = payload.message || `El paciente ${patientName} (${roomNumber}) activó alerta de emergencia desde ${cleanDeviceId}.`;
 
-  // Insertar en tabla alerts
-  const insAlert = await db.query(`
-    INSERT INTO alerts (
-      folio, event_id, patient_id, device_id, type, alert_type, title, criticality, severity,
-      shift_type, message, current_status, status, assigned_nurse_id
-    ) VALUES (
-      $1, $2, $3, $4, 'EMERGENCY_BUTTON', 'EMERGENCY_BUTTON', $5, 'CRITICA', 'CRITICA',
-      $6, $7, 'PENDIENTE', 'PENDIENTE', $8
-    )
-    ON CONFLICT (event_id) WHERE event_id IS NOT NULL DO NOTHING
-    RETURNING *;
-  `, [folio, cleanEventId, patientUuid, cleanDeviceId, alertTitle, currentShift, alertMsg, assignedNurseId]);
+  // Inserción segura de la alerta
+  const alertRecord = await insertAlertSafe(db, {
+    folio,
+    eventId: cleanEventId,
+    patientId: patientUuid,
+    deviceId: cleanDeviceId,
+    type: 'EMERGENCY_BUTTON',
+    title: alertTitle,
+    severity: 'CRITICA',
+    shiftType: currentShift,
+    message: alertMsg,
+    status: 'PENDIENTE',
+    nurseId: assignedNurseId,
+  });
 
-  const alertRecord = insAlert.rows[0] || null;
   const alertIdStr = alertRecord ? alertRecord.id.toString() : folio;
 
   // Insertar ticket operativo asociado
@@ -304,16 +651,16 @@ async function processEmergencyEvent(db, payload) {
     }
   }
 
-  // Notificación SMS vía SNS si hay teléfono
+  // Notificación SMS vía SNS con timeout seguro (máx 3.5s)
   if (snsClient && PublishCommand && recipientPhone) {
     let cleanPhone = recipientPhone.trim().replace(/[\s\-\(\)\.]/g, '');
     if (!cleanPhone.startsWith('+')) cleanPhone = cleanPhone.length === 10 ? '+52' + cleanPhone : '+' + cleanPhone;
     if (/^\+[1-9]\d{7,14}$/.test(cleanPhone)) {
       try {
-        await snsClient.send(new PublishCommand({
+        await withTimeout(snsClient.send(new PublishCommand({
           PhoneNumber: cleanPhone,
           Message: `[HealthNet ALERTA] ${patientName} (${roomNumber}): ${alertTitle}. Folio: ${folio}`,
-        }));
+        })), 3500, 'SNS publish timeout');
       } catch (snsErr) {
         console.warn('[processEmergencyEvent] Error enviando SMS SNS:', snsErr.message);
       }
@@ -357,6 +704,7 @@ exports.handler = async (event) => {
   if (!event.httpMethod && (event.deviceId || event.device_id)) {
     const db = await pool.connect();
     try {
+      await ensureSchemaCompatibility(db);
       const result = await processEmergencyEvent(db, event);
       return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(result) };
     } catch (err) {
@@ -394,6 +742,9 @@ exports.handler = async (event) => {
 
   const db = await pool.connect();
   try {
+    // Autosanación del esquema en la primera conexión activa
+    await ensureSchemaCompatibility(db);
+
     // =========================================================================
     // 1. RUTAS DE PACIENTES (/patients)
     // =========================================================================
@@ -423,12 +774,16 @@ exports.handler = async (event) => {
         await db.query(`
           INSERT INTO audit_log (user_id, user_email, user_role, action, entity_type, entity_id, details)
           VALUES ($1, $2, $3, 'ARCHIVE_PATIENT', 'patient', $4, $5);
-        `, [callerUserId, callerEmail, callerRole, paramId, `Archivo asistencial de paciente: ${reason}`]);
+        `, [callerUserId, callerEmail, callerRole, resolvedId, `Archivo asistencial por ${callerEmail}: ${reason}`]);
 
-        return response(200, { message: 'Paciente archivado exitosamente.', id: resolvedId });
+        return response(200, {
+          success: true,
+          message: 'Paciente archivado asistencialmente de forma correcta.',
+          id: resolvedId,
+        });
       }
 
-      // 1.2 REACTIVACIÓN ASISTENCIAL (PUT /patients/:id/unarchive)
+      // 1.2 REACTIVACIÓN ASISTENCIAL LÓGICA (PUT /patients/:id/unarchive)
       if (paramId && subAction === 'unarchive' && (method === 'PUT' || method === 'POST')) {
         const resolvedId = await resolvePatientUuid(db, paramId);
         if (!resolvedId) {
@@ -449,9 +804,13 @@ exports.handler = async (event) => {
         await db.query(`
           INSERT INTO audit_log (user_id, user_email, user_role, action, entity_type, entity_id, details)
           VALUES ($1, $2, $3, 'UNARCHIVE_PATIENT', 'patient', $4, 'Reactivación de expediente asistencial');
-        `, [callerUserId, callerEmail, callerRole, paramId]);
+        `, [callerUserId, callerEmail, callerRole, resolvedId]);
 
-        return response(200, { message: 'Paciente reactivado exitosamente.', id: resolvedId });
+        return response(200, {
+          success: true,
+          message: 'Paciente reactivado exitosamente en el sistema.',
+          id: resolvedId,
+        });
       }
 
       // 1.3 LISTADO DE PACIENTES (GET /patients)
@@ -463,17 +822,15 @@ exports.handler = async (event) => {
             p.full_name,
             p.birth_date,
             p.gender,
+            p.height_cm,
+            p.weight_kg,
             p.room_number,
             p.floor,
             p.bed_number,
-            p.contact_name,
-            p.contact_phone,
-            p.weight_kg,
-            p.height_cm,
-            p.weight_kg AS weight,
-            p.height_cm AS height,
             p.assigned_nurse_id,
             p.medical_notes,
+            p.contact_name,
+            p.contact_phone,
             p.is_active,
             p.is_archived,
             p.archived_at,
@@ -719,68 +1076,17 @@ exports.handler = async (event) => {
 
       // 2.2 RECONOCIMIENTO DE ALERTA (PUT /alerts/:id/acknowledge)
       if (paramId && subAction === 'acknowledge' && (method === 'PUT' || method === 'POST')) {
-        const updRes = await db.query(`
-          UPDATE alerts SET
-            current_status = 'EN_ATENCION',
-            status = 'EN_ATENCION',
-            acknowledged = TRUE,
-            acknowledged_at = CURRENT_TIMESTAMP
-          WHERE id::text = $1 OR folio = $1
-          RETURNING *;
-        `, [paramId]);
-
-        if (updRes.rows.length === 0) {
+        const updatedAlert = await updateAlertSafe(db, paramId, 'EN_ATENCION', true, 'Alerta reconocida por personal de guardia', callerUserId);
+        if (!updatedAlert) {
           return response(404, { message: 'Alerta no encontrada.' });
         }
-
-        const alertUuid = updRes.rows[0].id;
-        if (callerUserId) {
-          await db.query(`
-            INSERT INTO alert_tracking (alert_id, user_id, status_changed_to, status, action_notes, notes)
-            VALUES ($1, $2, 'EN_ATENCION', 'EN_ATENCION', 'Alerta reconocida por personal de guardia', 'Alerta reconocida por personal de guardia');
-          `, [alertUuid, callerUserId]);
-        }
-
-        return response(200, updRes.rows[0]);
+        return response(200, updatedAlert);
       }
 
       // 2.3 LISTADO DE ALERTAS (GET /alerts)
       if (method === 'GET') {
-        const sql = `
-          SELECT
-            a.id,
-            a.folio,
-            a.event_id,
-            a.patient_id,
-            a.device_id,
-            COALESCE(a.alert_type, a.type) AS alert_type,
-            COALESCE(a.type, a.alert_type) AS type,
-            a.title,
-            COALESCE(a.severity, a.criticality) AS severity,
-            COALESCE(a.criticality, a.severity) AS criticality,
-            a.clinical_value,
-            a.shift_type,
-            a.message,
-            COALESCE(a.status, a.current_status) AS status,
-            COALESCE(a.current_status, a.status) AS current_status,
-            a.created_at,
-            COALESCE(a.acknowledged, a.acknowledged_at IS NOT NULL) AS acknowledged,
-            a.acknowledged_at,
-            a.resolved_at,
-            p.full_name AS patient_name,
-            p.room_number,
-            p.floor,
-            COALESCE(a.assigned_nurse_id, p.assigned_nurse_id) AS assigned_nurse_id,
-            u.full_name AS assigned_nurse_name,
-            u.full_name AS assigned_to
-          FROM alerts a
-          LEFT JOIN patients p ON a.patient_id = p.id
-          LEFT JOIN users u ON COALESCE(a.assigned_nurse_id, p.assigned_nurse_id) = u.id
-          ORDER BY a.created_at DESC
-          LIMIT 200;
-        `;
-        const res = await db.query(sql);
-        return response(200, res.rows);
+        const rows = await getAlertsList(db);
+        return response(200, rows);
       }
 
       // 2.4 CREACIÓN DE ALERTA (POST /alerts)
@@ -806,28 +1112,20 @@ exports.handler = async (event) => {
           : null;
         const alertType = body.type || body.alertType || 'VITAL_SIGN';
 
-        const insRes = await db.query(`
-          INSERT INTO alerts (
-            folio, event_id, patient_id, device_id, type, alert_type, title, criticality, severity,
-            shift_type, message, current_status, status, assigned_nurse_id
-          ) VALUES (
-            $1, $2, $3, $4, $5, $5, $6, $7, $7, $8, $9, 'PENDIENTE', 'PENDIENTE', $10
-          )
-          RETURNING *;
-        `, [
+        const createdAlert = await insertAlertSafe(db, {
           folio,
           eventId,
-          resolvedPatientId,
-          tckDeviceId,
-          alertType,
-          body.title || 'Alerta de Signos Vitales',
+          patientId: resolvedPatientId,
+          deviceId: tckDeviceId,
+          type: alertType,
+          title: body.title || 'Alerta de Signos Vitales',
           severity,
-          tckShift,
-          body.message || body.description || 'Parámetro fuera de umbral.',
-          tckNurseId,
-        ]);
-
-        const createdAlert = insRes.rows[0];
+          shiftType: tckShift,
+          message: body.message || body.description || 'Parámetro fuera de umbral.',
+          status: 'PENDIENTE',
+          nurseId: tckNurseId,
+          clinicalValue: body.clinicalValue || null,
+        });
 
         // Sincronizar creación de ticket operativo
         try {
@@ -851,7 +1149,7 @@ exports.handler = async (event) => {
             ON CONFLICT (folio) DO NOTHING;
           `, [
             folio,
-            createdAlert.id.toString(),
+            createdAlert ? createdAlert.id.toString() : folio,
             body.origin || 'SENSOR',
             eventId,
             resolvedPatientId,
@@ -874,36 +1172,26 @@ exports.handler = async (event) => {
           console.warn('[POST /alerts] Error sincronizando ticket:', tckErr.message);
         }
 
-        return response(201, createdAlert);
+        return response(201, createdAlert || { folio, status: 'PENDIENTE' });
       }
 
       // 2.5 CAMBIO DE ESTADO DE ALERTA (PUT/PATCH /alerts/:id)
       if ((method === 'PUT' || method === 'PATCH') && paramId) {
         const newStatus = (body.status || 'ATENDIDA').toUpperCase();
-        const updRes = await db.query(`
-          UPDATE alerts SET
-            status = $1,
-            current_status = $1,
-            acknowledged = CASE WHEN $1 IN ('EN_PROCESO', 'ATENDIDA', 'RESUELTA') THEN TRUE ELSE acknowledged END,
-            acknowledged_at = CASE WHEN $1 IN ('EN_PROCESO', 'ATENDIDA', 'RESUELTA') THEN COALESCE(acknowledged_at, CURRENT_TIMESTAMP) ELSE acknowledged_at END,
-            resolved_at = CASE WHEN $1 IN ('ATENDIDA', 'RESUELTA') THEN CURRENT_TIMESTAMP ELSE resolved_at END
-          WHERE id::text = $2 OR folio = $2
-          RETURNING *;
-        `, [newStatus, paramId]);
+        const updatedAlert = await updateAlertSafe(
+          db,
+          paramId,
+          newStatus,
+          ['EN_PROCESO', 'ATENDIDA', 'RESUELTA'].includes(newStatus),
+          body.notes || `Estado actualizado a ${newStatus}`,
+          callerUserId
+        );
 
-        if (updRes.rows.length === 0) {
+        if (!updatedAlert) {
           return response(404, { message: 'Alerta no encontrada.' });
         }
 
-        const alertUuid = updRes.rows[0].id;
-        if (callerUserId) {
-          await db.query(`
-            INSERT INTO alert_tracking (alert_id, user_id, status_changed_to, status, action_notes, notes)
-            VALUES ($1, $2, $3, $3, $4, $4);
-          `, [alertUuid, callerUserId, newStatus, body.notes || `Estado actualizado a ${newStatus}`]);
-        }
-
-        return response(200, updRes.rows[0]);
+        return response(200, updatedAlert);
       }
     }
 
@@ -922,7 +1210,6 @@ exports.handler = async (event) => {
           return response(400, { message: 'El texto de la nota clínica es obligatorio.' });
         }
 
-        // Resolver UUID del ticket
         const tRes = await db.query('SELECT id, folio FROM tickets WHERE id::text = $1 OR folio = $1 LIMIT 1;', [paramId]);
         if (tRes.rows.length === 0) {
           return response(404, { message: 'Ticket no encontrado.' });
@@ -966,17 +1253,12 @@ exports.handler = async (event) => {
           RETURNING *;
         `, [newStatus, resNotes, callerUserId, ticketUuid]);
 
-        // Sincronizar alerta relacionada
+        // Sincronizar alerta relacionada de forma segura
         const alertStatus = newStatus === 'completado' ? 'ATENDIDA' : (newStatus === 'en_progreso' ? 'EN_ATENCION' : 'PENDIENTE');
-        await db.query(`
-          UPDATE alerts SET
-            status = $1,
-            current_status = $1,
-            acknowledged = CASE WHEN $1 IN ('EN_ATENCION', 'ATENDIDA') THEN TRUE ELSE acknowledged END,
-            acknowledged_at = CASE WHEN $1 IN ('EN_ATENCION', 'ATENDIDA') THEN COALESCE(acknowledged_at, CURRENT_TIMESTAMP) ELSE acknowledged_at END,
-            resolved_at = CASE WHEN $1 = 'ATENDIDA' THEN CURRENT_TIMESTAMP ELSE resolved_at END
-          WHERE folio = $2 OR id::text = $3;
-        `, [alertStatus, ticketFolio, tRes.rows[0].alert_id || '']);
+        const alertTarget = ticketFolio || tRes.rows[0].alert_id;
+        if (alertTarget) {
+          await updateAlertSafe(db, alertTarget, alertStatus, ['EN_ATENCION', 'ATENDIDA'].includes(alertStatus), resNotes, callerUserId);
+        }
 
         const actAction = newStatus === 'completado' ? 'COMPLETADO' : 'ACTUALIZADO';
         await db.query(`
@@ -1049,23 +1331,23 @@ exports.handler = async (event) => {
         let activityByTicket = {};
 
         if (ticketIds.length > 0) {
-          const [notesRes, transfersRes, activityRes] = await Promise.all([
+          const [nRes, tRes, aRes] = await Promise.all([
             db.query('SELECT * FROM ticket_notes WHERE ticket_id = ANY($1) ORDER BY created_at ASC;', [ticketIds]),
-            db.query('SELECT * FROM ticket_transfers WHERE ticket_id = ANY($1) ORDER BY created_at ASC;', [ticketIds]),
+            db.query('SELECT * FROM ticket_transfers WHERE ticket_id = ANY($1) ORDER BY created_at DESC;', [ticketIds]),
             db.query('SELECT * FROM ticket_activity WHERE ticket_id = ANY($1) ORDER BY created_at ASC;', [ticketIds]),
           ]);
 
-          for (const n of notesRes.rows) {
-            if (!notesByTicket[n.ticket_id]) notesByTicket[n.ticket_id] = [];
-            notesByTicket[n.ticket_id].push(n);
+          for (const note of nRes.rows) {
+            if (!notesByTicket[note.ticket_id]) notesByTicket[note.ticket_id] = [];
+            notesByTicket[note.ticket_id].push(note);
           }
-          for (const tr of transfersRes.rows) {
+          for (const tr of tRes.rows) {
             if (!transfersByTicket[tr.ticket_id]) transfersByTicket[tr.ticket_id] = [];
             transfersByTicket[tr.ticket_id].push(tr);
           }
-          for (const a of activityRes.rows) {
-            if (!activityByTicket[a.ticket_id]) activityByTicket[a.ticket_id] = [];
-            activityByTicket[a.ticket_id].push(a);
+          for (const act of aRes.rows) {
+            if (!activityByTicket[act.ticket_id]) activityByTicket[act.ticket_id] = [];
+            activityByTicket[act.ticket_id].push(act);
           }
         }
 
@@ -1073,7 +1355,7 @@ exports.handler = async (event) => {
           ...t,
           notes: notesByTicket[t.id] || [],
           transfers: transfersByTicket[t.id] || [],
-          activity_log: activityByTicket[t.id] || [],
+          activityLog: activityByTicket[t.id] || [],
         }));
 
         return response(200, enriched);
@@ -1081,7 +1363,7 @@ exports.handler = async (event) => {
     }
 
     // =========================================================================
-    // 4. RUTAS DE USUARIOS (/users)
+    // 4. RUTAS DE USUARIOS Y PERSONAL (/users)
     // =========================================================================
     if (rootResource === 'users') {
       // 4.1 ESTADO / SUSPENSIÓN (PUT /users/:id/status)
@@ -1108,14 +1390,14 @@ exports.handler = async (event) => {
           return response(404, { message: 'Usuario no encontrado.' });
         }
 
-        // Sincronizar con Cognito
+        // Sincronizar con Cognito con timeout seguro (máx 3.5s)
         if (cognitoClient && (AdminDisableUserCommand || AdminEnableUserCommand)) {
           const userEmail = updUser.rows[0].email;
           try {
             if (!isActive && AdminDisableUserCommand) {
-              await cognitoClient.send(new AdminDisableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail }));
+              await withTimeout(cognitoClient.send(new AdminDisableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito AdminDisableUser timeout');
             } else if (isActive && AdminEnableUserCommand) {
-              await cognitoClient.send(new AdminEnableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail }));
+              await withTimeout(cognitoClient.send(new AdminEnableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito AdminEnableUser timeout');
             }
           } catch (cogErr) {
             console.warn('[Cognito status sync]:', cogErr.message);
@@ -1148,10 +1430,10 @@ exports.handler = async (event) => {
 
         if (cognitoClient && AdminResetUserPasswordCommand) {
           try {
-            await cognitoClient.send(new AdminResetUserPasswordCommand({
+            await withTimeout(cognitoClient.send(new AdminResetUserPasswordCommand({
               UserPoolId: USER_POOL_ID,
               Username: userRec.email,
-            }));
+            })), 3500, 'Cognito AdminResetUserPassword timeout');
           } catch (cogErr) {
             console.warn('[Cognito reset password error]:', cogErr.message);
           }
@@ -1209,27 +1491,35 @@ exports.handler = async (event) => {
               ],
               MessageAction: 'SUPPRESS',
             });
-            const cRes = await cognitoClient.send(createCmd);
+            const cRes = await withTimeout(cognitoClient.send(createCmd), 3500, 'Cognito AdminCreateUser timeout');
             cognitoSub = cRes.User?.Attributes?.find((a) => a.Name === 'sub')?.Value;
 
             if (AdminSetUserPasswordCommand) {
-              await cognitoClient.send(new AdminSetUserPasswordCommand({
-                UserPoolId: USER_POOL_ID,
-                Username: email,
-                Password: password,
-                Permanent: true,
-              }));
+              try {
+                await withTimeout(cognitoClient.send(new AdminSetUserPasswordCommand({
+                  UserPoolId: USER_POOL_ID,
+                  Username: email,
+                  Password: password,
+                  Permanent: true,
+                })), 3500, 'Cognito AdminSetUserPassword timeout');
+              } catch (pwErr) {
+                console.warn('[Cognito AdminSetUserPassword]:', pwErr.message);
+              }
             }
 
             if (AdminAddUserToGroupCommand) {
-              await cognitoClient.send(new AdminAddUserToGroupCommand({
-                UserPoolId: USER_POOL_ID,
-                Username: email,
-                GroupName: role,
-              })).catch(() => {});
+              try {
+                await withTimeout(cognitoClient.send(new AdminAddUserToGroupCommand({
+                  UserPoolId: USER_POOL_ID,
+                  Username: email,
+                  GroupName: role,
+                })), 3500, 'Cognito AdminAddUserToGroup timeout');
+              } catch (grpErr) {
+                console.warn('[Cognito AdminAddUserToGroup]:', grpErr.message);
+              }
             }
           } catch (cErr) {
-            console.warn('[Cognito createUser]:', cErr.message);
+            console.warn('[Cognito createUser error / timeout]:', cErr.message);
           }
         }
 
@@ -1242,44 +1532,79 @@ exports.handler = async (event) => {
             full_name = EXCLUDED.full_name,
             phone_number = EXCLUDED.phone_number,
             role_id = EXCLUDED.role_id,
+            default_shift = EXCLUDED.default_shift,
             is_active = TRUE,
-            default_shift = COALESCE(EXCLUDED.default_shift, users.default_shift),
             updated_at = CURRENT_TIMESTAMP
-          RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift;
+          RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift, created_at;
         `, [userId, role, email, fullName, phone, defaultShift]);
 
         await db.query(`
           INSERT INTO audit_log (user_id, user_email, user_role, action, entity_type, entity_id, details)
           VALUES ($1, $2, $3, 'CREATE_USER', 'user', $4, $5);
-        `, [callerUserId, callerEmail, callerRole, userId, `Alta de usuario clínico: ${fullName} (${role})`]);
+        `, [callerUserId, callerEmail, callerRole, userId, `Alta de nuevo personal ${fullName} (${role})`]);
 
-        return response(201, insUser.rows[0]);
-      }
-
-      // 4.5 ACTUALIZACIÓN GENERAL DE USUARIO (PUT/PATCH /users/:id)
-      if ((method === 'PUT' || method === 'PATCH') && paramId) {
-        if (callerRole !== 'admin') {
-          return response(403, { message: 'Solo el administrador puede modificar datos de usuario.' });
+        // Enviar credenciales por correo vía SES (máx 3.5s timeout)
+        if (sesClient && SendEmailCommand) {
+          try {
+            await withTimeout(sesClient.send(new SendEmailCommand({
+              Source: SES_SOURCE_EMAIL,
+              Destination: { ToAddresses: [email] },
+              Message: {
+                Subject: { Data: 'Bienvenido a HealthNet — Tus Credenciales de Acceso' },
+                Body: {
+                  Html: {
+                    Data: `
+                      <h2>Bienvenido a HealthNet</h2>
+                      <p>Hola <strong>${fullName}</strong>, se ha creado tu cuenta institucional con rol: <strong>${role}</strong>.</p>
+                      <p><strong>Usuario / Email:</strong> ${email}</p>
+                      <p><strong>Contraseña Temporal:</strong> ${password}</p>
+                      <p>Accede a la plataforma web para comenzar.</p>
+                    `,
+                  },
+                },
+              },
+            })), 3500, 'SES sendEmail timeout');
+          } catch (sesErr) {
+            console.warn('[SES SendEmail error]:', sesErr.message);
+          }
         }
 
-        const { isActive, fullName, phone, phoneNumber, defaultShift, suspendedReason } = body;
+        return response(201, {
+          success: true,
+          message: 'Usuario registrado exitosamente.',
+          user: insUser.rows[0],
+        });
+      }
+
+      // 4.5 ACTUALIZACIÓN DE USUARIOS (PUT /users/:id)
+      if ((method === 'PUT' || method === 'PATCH') && paramId && !subAction) {
+        if (callerRole !== 'admin') {
+          return response(403, { message: 'Solo el administrador puede modificar datos de personal.' });
+        }
+
+        const { fullName, phoneNumber, phone, defaultShift, roleId, role, is_active, isActive, suspendedReason } = body;
+        const targetActive = isActive !== undefined ? Boolean(isActive) : (is_active !== undefined ? Boolean(is_active) : null);
+        const targetRole = roleId || role || null;
+
         const updUser = await db.query(`
           UPDATE users SET
-            is_active = COALESCE($1, is_active),
-            full_name = COALESCE($2, full_name),
+            full_name = COALESCE($1, full_name),
+            role_id = COALESCE($2, role_id),
             phone_number = COALESCE($3, phone_number),
             default_shift = COALESCE($4, default_shift),
-            suspended_at = CASE WHEN $1 = FALSE THEN CURRENT_TIMESTAMP WHEN $1 = TRUE THEN NULL ELSE suspended_at END,
-            suspended_by = CASE WHEN $1 = FALSE THEN $5 WHEN $1 = TRUE THEN NULL ELSE suspended_by END,
-            suspended_reason = CASE WHEN $1 = FALSE THEN $6 WHEN $1 = TRUE THEN NULL ELSE suspended_reason END,
+            is_active = CASE WHEN $5::boolean IS NOT NULL THEN $5::boolean ELSE is_active END,
+            suspended_at = CASE WHEN $5::boolean = FALSE THEN CURRENT_TIMESTAMP WHEN $5::boolean = TRUE THEN NULL ELSE suspended_at END,
+            suspended_by = CASE WHEN $5::boolean = FALSE THEN $6 WHEN $5::boolean = TRUE THEN NULL ELSE suspended_by END,
+            suspended_reason = CASE WHEN $5::boolean = FALSE THEN $7 WHEN $5::boolean = TRUE THEN NULL ELSE suspended_reason END,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id::text = $7 OR email = $7
-          RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift;
+          WHERE id::text = $8 OR email = $8
+          RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift, suspended_at, suspended_by, suspended_reason;
         `, [
-          isActive !== undefined ? Boolean(isActive) : null,
           fullName || null,
+          targetRole,
           phoneNumber || phone || null,
           defaultShift || null,
+          targetActive,
           callerEmail,
           suspendedReason || null,
           paramId,
@@ -1691,9 +2016,15 @@ exports.handler = async (event) => {
     // 10. MÉTRICAS DEL TABLERO (/dashboard/metrics)
     // =========================================================================
     if (rootResource === 'dashboard' && paramId === 'metrics' && method === 'GET') {
+      const alertCols = await getTableColumns(db, 'alerts');
+      const statusCol = alertCols.has('status') ? 'status' : (alertCols.has('current_status') ? 'current_status' : null);
+      const alertQuery = statusCol
+        ? `SELECT COUNT(*)::int AS total FROM alerts WHERE ${statusCol} = 'PENDIENTE';`
+        : 'SELECT 0::int AS total;';
+
       const [patientsCount, activeAlertsCount, openTicketsCount, braceletsCount] = await Promise.all([
         db.query('SELECT COUNT(*)::int AS total FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE;'),
-        db.query("SELECT COUNT(*)::int AS total FROM alerts WHERE status = 'PENDIENTE' OR current_status = 'PENDIENTE';"),
+        db.query(alertQuery),
         db.query("SELECT COUNT(*)::int AS total FROM tickets WHERE status != 'completado' AND status != 'cerrado';"),
         db.query("SELECT COUNT(*)::int AS total FROM bracelets WHERE status = 'ASIGNADO';"),
       ]);
