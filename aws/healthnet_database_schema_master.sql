@@ -518,7 +518,7 @@ CREATE TRIGGER trg_tickets_updated_at
 -- TRIGGERS DE SINCRONIZACIÓN DUAL BIDIRECCIONAL (Garantía de Compatibilidad Total)
 -- ──────────────────────────────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION sync_alerts_dual_columns()
-RETURNS TRIGGER AS 
+RETURNS TRIGGER AS $$
 BEGIN
     -- Sincronizar status <-> current_status
     IF TG_OP = 'INSERT' THEN
@@ -581,7 +581,7 @@ BEGIN
 
     RETURN NEW;
 END;
- LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_sync_alerts_dual ON alerts;
 CREATE TRIGGER trg_sync_alerts_dual
@@ -591,7 +591,7 @@ CREATE TRIGGER trg_sync_alerts_dual
 
 -- Sincronización dual para alert_tracking
 CREATE OR REPLACE FUNCTION sync_alert_tracking_dual_columns()
-RETURNS TRIGGER AS 
+RETURNS TRIGGER AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NEW.status IS NOT NULL AND NEW.status_changed_to IS NULL THEN
@@ -608,7 +608,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
- LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_sync_alert_tracking_dual ON alert_tracking;
 CREATE TRIGGER trg_sync_alert_tracking_dual
@@ -618,7 +618,7 @@ CREATE TRIGGER trg_sync_alert_tracking_dual
 
 -- Sincronización dual para clinical_measurements
 CREATE OR REPLACE FUNCTION sync_measurements_dual_columns()
-RETURNS TRIGGER AS 
+RETURNS TRIGGER AS $$
 BEGIN
     IF NEW.measured_at IS NOT NULL AND NEW.recorded_at IS NULL THEN
         NEW.recorded_at := NEW.measured_at;
@@ -627,7 +627,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
- LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_sync_measurements_dual ON clinical_measurements;
 CREATE TRIGGER trg_sync_measurements_dual
@@ -637,7 +637,7 @@ CREATE TRIGGER trg_sync_measurements_dual
 
 -- Sincronización dual para nurse_shift_assignments
 CREATE OR REPLACE FUNCTION sync_nurse_shifts_dual_columns()
-RETURNS TRIGGER AS 
+RETURNS TRIGGER AS $$
 BEGIN
     IF NEW.days IS NOT NULL AND NEW.days_of_week IS NULL THEN
         NEW.days_of_week := NEW.days;
@@ -646,7 +646,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
- LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_sync_nurse_shifts_dual ON nurse_shift_assignments;
 CREATE TRIGGER trg_sync_nurse_shifts_dual
