@@ -1,13 +1,18 @@
 #!/bin/bash
-# ──────────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
 # HEALTH NET — Configuración Completa de API Gateway en us-west-1
-# Este script crea o actualiza los recursos en la API REST de HealthNet:
-# - /patients y /patients/{deviceId}
-# - /patients/{deviceId}/archive y /patients/{deviceId}/unarchive
-# - /users, /users/{id}/status, /users/{id}/reset-password
+# Crea y configura TODOS los recursos clínicos, telemetría y proxy codicioso
+# con soporte de CORS Mock OPTIONS y Proxy Integration hacia la Lambda:
+# - /{proxy+} (Greedy proxy para captura universal)
+# - /patients, /patients/{deviceId}, /patients/{deviceId}/archive, /unarchive
+# - /alerts, /alerts/{alertId}, /alerts/{alertId}/acknowledge, /alerts/emergency
+# - /tickets, /tickets/{ticketId}, /tickets/{ticketId}/status, /notes, /transfer
+# - /measurements
 # - /audit-logs
-# Configura la integración proxy con Lambda y despliega en 'prod'.
-# ──────────────────────────────────────────────────────────────────────
+# - /facility-shifts, /nurse-shifts, /patient-shift-assignments
+# - /dashboard/metrics
+# - Gateway Responses DEFAULT_4XX y DEFAULT_5XX con CORS
+# ══════════════════════════════════════════════════════════════════════════
 
 set -e
 
@@ -25,7 +30,17 @@ echo "=============================================================="
 ROOT_ID=$(aws apigateway get-resources --rest-api-id ${API_ID} --region ${REGION} --query 'items[?path==`/`].id' --output text)
 echo "Recurso Raíz ID: ${ROOT_ID}"
 
-# Función auxiliar para crear recurso con método ANY proxy si no existe
+enable_cors() {
+    local res_id=$1
+    aws apigateway put-method --rest-api-id ${API_ID} --resource-id ${res_id} --http-method OPTIONS --authorization-type "NONE" --region ${REGION} 2>/dev/null || true
+    aws apigateway put-method-response --rest-api-id ${API_ID} --resource-id ${res_id} --http-method OPTIONS --status-code 200 \
+        --response-parameters "method.response.header.Access-Control-Allow-Origin=false,method.response.header.Access-Control-Allow-Headers=false,method.response.header.Access-Control-Allow-Methods=false" --region ${REGION} 2>/dev/null || true
+    aws apigateway put-integration --rest-api-id ${API_ID} --resource-id ${res_id} --http-method OPTIONS --type MOCK \
+        --request-templates '{"application/json":"{\"statusCode\": 200}"}' --region ${REGION} 2>/dev/null || true
+    aws apigateway put-integration-response --rest-api-id ${API_ID} --resource-id ${res_id} --http-method OPTIONS --status-code 200 \
+        --response-parameters "{\"method.response.header.Access-Control-Allow-Origin\":\"'*'\",\"method.response.header.Access-Control-Allow-Headers\":\"'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Id,X-User-Email,x-user-role,x-user-id,x-user-email,Accept,Origin,X-Requested-With'\",\"method.response.header.Access-Control-Allow-Methods\":\"'OPTIONS,GET,POST,PUT,PATCH,DELETE'\"}" --region ${REGION} 2>/dev/null || true
+}
+
 setup_proxy_resource() {
     local parent_id=$1
     local path_part=$2
@@ -37,53 +52,52 @@ setup_proxy_resource() {
         res_id=$(aws apigateway create-resource --rest-api-id ${API_ID} --parent-id ${parent_id} --path-part "${path_part}" --region ${REGION} --query 'id' --output text)
     fi
 
-    echo "Configurando integración Lambda ANY en ${full_path} (ID: ${res_id})..."
+    echo "Configurando integración ANY en ${full_path} (ID: ${res_id})..."
     aws apigateway put-method --rest-api-id ${API_ID} --resource-id ${res_id} --http-method ANY --authorization-type "NONE" --region ${REGION} 2>/dev/null || true
     aws apigateway put-integration --rest-api-id ${API_ID} --resource-id ${res_id} --http-method ANY --type AWS_PROXY --integration-http-method POST --uri "arn:aws:apigateway:${REGION}:lambda:path/2015-03-31/functions/${LAMBDA_ARN}/invocations" --region ${REGION}
-    
+
+    enable_cors ${res_id}
     echo "${res_id}"
 }
 
-# 2. Recurso /patients
+# Habilitar CORS en Raíz (/)
+enable_cors ${ROOT_ID}
+
+# 2. Recurso Proxy Codicioso /{proxy+} (Atiende cualquier ruta no explícita)
+PROXY_ID=$(setup_proxy_resource ${ROOT_ID} "{proxy+}" "/{proxy+}")
+
+# 3. Recursos de Pacientes
 PATIENTS_ID=$(setup_proxy_resource ${ROOT_ID} "patients" "/patients")
-
-# 3. Recurso /patients/{deviceId}
 DEVICE_ID=$(setup_proxy_resource ${PATIENTS_ID} "{deviceId}" "/patients/{deviceId}")
-
-# 4. Recurso /patients/{deviceId}/archive
 ARCHIVE_ID=$(setup_proxy_resource ${DEVICE_ID} "archive" "/patients/{deviceId}/archive")
-
-# 5. Recurso /patients/{deviceId}/unarchive
 UNARCHIVE_ID=$(setup_proxy_resource ${DEVICE_ID} "unarchive" "/patients/{deviceId}/unarchive")
 
-# 6. Recurso /users
+# 4. Recursos de Usuarios
 USERS_ID=$(setup_proxy_resource ${ROOT_ID} "users" "/users")
-
-# 7. Recurso /users/{id}
 USER_ITEM_ID=$(setup_proxy_resource ${USERS_ID} "{id}" "/users/{id}")
-
-# 8. Recurso /users/{id}/status
 USER_STATUS_ID=$(setup_proxy_resource ${USER_ITEM_ID} "status" "/users/{id}/status")
-
-# 9. Recurso /users/{id}/reset-password
 USER_RESET_ID=$(setup_proxy_resource ${USER_ITEM_ID} "reset-password" "/users/{id}/reset-password")
 
-# 10. Recurso /audit-logs
-AUDIT_ID=$(setup_proxy_resource ${ROOT_ID} "audit-logs" "/audit-logs")
-
-# 11. Recurso /alerts y subrutas
+# 5. Recursos de Alertas
 ALERTS_ID=$(setup_proxy_resource ${ROOT_ID} "alerts" "/alerts")
+ALERT_EMG_ID=$(setup_proxy_resource ${ALERTS_ID} "emergency" "/alerts/emergency")
 ALERT_ITEM_ID=$(setup_proxy_resource ${ALERTS_ID} "{alertId}" "/alerts/{alertId}")
 ACK_ID=$(setup_proxy_resource ${ALERT_ITEM_ID} "acknowledge" "/alerts/{alertId}/acknowledge")
 
-# 12. Recurso /tickets y subrutas
+# 6. Recursos de Tickets
 TICKETS_ID=$(setup_proxy_resource ${ROOT_ID} "tickets" "/tickets")
 TICKET_ITEM_ID=$(setup_proxy_resource ${TICKETS_ID} "{ticketId}" "/tickets/{ticketId}")
 TICKET_NOTES_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "notes" "/tickets/{ticketId}/notes")
 TICKET_STATUS_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "status" "/tickets/{ticketId}/status")
 TICKET_TRANSFER_ID=$(setup_proxy_resource ${TICKET_ITEM_ID} "transfer" "/tickets/{ticketId}/transfer")
 
-# 13. Turnos y Asignaciones
+# 7. Telemetría y Mediciones
+MEASUREMENTS_ID=$(setup_proxy_resource ${ROOT_ID} "measurements" "/measurements")
+
+# 8. Auditoría
+AUDIT_ID=$(setup_proxy_resource ${ROOT_ID} "audit-logs" "/audit-logs")
+
+# 9. Horarios y Turnos
 F_SHIFTS_ID=$(setup_proxy_resource ${ROOT_ID} "facility-shifts" "/facility-shifts")
 N_SHIFTS_ID=$(setup_proxy_resource ${ROOT_ID} "nurse-shifts" "/nurse-shifts")
 N_SHIFT_ITEM_ID=$(setup_proxy_resource ${N_SHIFTS_ID} "{id}" "/nurse-shifts/{id}")
@@ -91,20 +105,16 @@ PSA_ID=$(setup_proxy_resource ${ROOT_ID} "patient-shift-assignments" "/patient-s
 PSA_ITEM_ID=$(setup_proxy_resource ${PSA_ID} "{id}" "/patient-shift-assignments/{id}")
 PSA_WITHDRAW_ID=$(setup_proxy_resource ${PSA_ITEM_ID} "withdraw" "/patient-shift-assignments/{id}/withdraw")
 
-# 14. Mediciones y Métricas
-MEASUREMENTS_ID=$(setup_proxy_resource ${ROOT_ID} "measurements" "/measurements")
+# 10. Tablero y Métricas
 DASHBOARD_ID=$(setup_proxy_resource ${ROOT_ID} "dashboard" "/dashboard")
 DASHBOARD_METRICS_ID=$(setup_proxy_resource ${DASHBOARD_ID} "metrics" "/dashboard/metrics")
 
-# 15. Recurso Proxy Codicioso {proxy+} en Raíz (Garantiza que cualquier ruta nueva sea atendida por Lambda)
-PROXY_ID=$(setup_proxy_resource ${ROOT_ID} "{proxy+}" "/{proxy+}")
-
-# 16. Otorgar permisos a API Gateway para invocar la función Lambda
+# 11. Permisos de Lambda
 echo "Actualizando permisos de invocación para la función Lambda..."
 aws lambda add-permission --function-name ${LAMBDA_NAME} --statement-id apigateway-invoke-permission-all --action lambda:InvokeFunction --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*/*/*" 2>/dev/null || true
 
-# 17. Configurar Gateway Responses con cabeceras CORS para DEFAULT_4XX y DEFAULT_5XX
-echo "Configurando Gateway Responses con CORS para DEFAULT_4XX y DEFAULT_5XX..."
+# 12. Gateway Responses con CORS
+echo "Configurando Gateway Responses con CORS..."
 CORS_ORIGIN="'*'"
 CORS_HEADERS="'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Id,X-User-Email,x-user-role,x-user-id,x-user-email,Accept,Origin,X-Requested-With'"
 CORS_METHODS="'OPTIONS,GET,POST,PUT,PATCH,DELETE'"
@@ -123,11 +133,11 @@ aws apigateway put-gateway-response \
   --response-parameters "{\"gatewayresponse.header.Access-Control-Allow-Origin\":\"${CORS_ORIGIN}\",\"gatewayresponse.header.Access-Control-Allow-Headers\":\"${CORS_HEADERS}\",\"gatewayresponse.header.Access-Control-Allow-Methods\":\"${CORS_METHODS}\"}" \
   --region "${REGION}" 2>/dev/null || true
 
-# 18. Desplegar en el stage 'prod'
-echo "Desplegando cambios en el stage 'prod'..."
+# 13. Despliegue en 'prod'
+echo "Desplegando en el stage 'prod'..."
 aws apigateway create-deployment --rest-api-id ${API_ID} --stage-name prod --region ${REGION}
 
 echo "=============================================================="
-echo "¡API REST configurada y desplegada con éxito!"
+echo "¡API Gateway configurada con CORS completo y desplegada en prod!"
 echo "Invoke URL: https://${API_ID}.execute-api.${REGION}.amazonaws.com/prod"
 echo "=============================================================="
