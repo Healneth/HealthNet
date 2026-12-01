@@ -158,7 +158,8 @@ class PatientsService {
     try {
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients`, {
         method: 'GET',
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
+        cache: 'no-store',
       })
 
       if (!response.ok) {
@@ -294,7 +295,8 @@ class PatientsService {
     try {
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/alerts`, {
         method: 'GET',
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
+        cache: 'no-store',
       })
 
       if (!response.ok) {
@@ -871,9 +873,12 @@ class PatientsService {
   }
 
   /**
-   * Consulta mediciones fisiológicas reales acumuladas de pacientes para análisis estadístico (RDS)
+   * Consulta mediciones fisiológicas reales acumuladas de pacientes para análisis estadístico y sincronización en vivo (RDS)
    */
-  async getPhysiologicalMeasurements(range: 'hoy' | 'semana' | 'mes' = 'hoy'): Promise<Array<{
+  async getPhysiologicalMeasurements(
+    range: 'hoy' | 'semana' | 'mes' = 'hoy',
+    limit: number = 200
+  ): Promise<Array<{
     id?: string | number;
     patientId?: string;
     patientName?: string;
@@ -882,33 +887,47 @@ class PatientsService {
     bpm: number;
     temperature: number;
     temp: number;
+    batteryLevel?: number;
+    fallDetected?: boolean;
     time: string;
-    recordedAt: string | number;
+    recordedAt: number;
     isSimulated?: boolean;
   }>> {
     if (!isApiConfigured()) {
       return []
     }
     try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/measurements?range=${range}`, {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/measurements?range=${range}&limit=${limit}`, {
         headers: getAuthHeaders(),
+        cache: 'no-store',
       })
       if (response.ok) {
         const json = await response.json()
         const list = Array.isArray(json) ? json : (json.data || json.items || [])
-        return list.map((item: any) => ({
-          id: item.id,
-          patientId: item.patientId || item.patient_id,
-          patientName: item.patientName || item.full_name,
-          deviceId: item.deviceId || item.device_id,
-          heartRate: Number(item.heartRate || item.heart_rate || item.bpm || 0),
-          bpm: Number(item.bpm || item.heart_rate || item.heartRate || 0),
-          temperature: Number(item.temperature || item.temp || 0),
-          temp: Number(item.temp || item.temperature || 0),
-          time: item.time || (item.measuredAt || item.recordedAt ? new Date(item.measuredAt || item.recordedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'),
-          recordedAt: item.measuredAt || item.recordedAt || Date.now(),
-          isSimulated: Boolean(item.isSimulated || item.is_simulated)
-        }))
+        return list.map((item: any) => {
+          const rawTs = item.timestamp || item.measured_at || item.recorded_at || item.measuredAt || item.recordedAt
+          let parsedTs = typeof rawTs === 'number' ? rawTs : (rawTs ? Date.parse(String(rawTs)) : Date.now())
+          if (isNaN(parsedTs) || parsedTs <= 0) {
+            parsedTs = Date.now()
+          } else if (parsedTs >= 1e9 && parsedTs < 1e12) {
+            parsedTs = parsedTs * 1000
+          }
+          return {
+            id: item.id,
+            patientId: item.patientId || item.patient_id,
+            patientName: item.patientName || item.patient_name || item.full_name,
+            deviceId: item.deviceId || item.device_id,
+            heartRate: Number(item.heartRate ?? item.heart_rate ?? item.bpm ?? 0),
+            bpm: Number(item.bpm ?? item.heart_rate ?? item.heartRate ?? 0),
+            temperature: Number(item.temperature ?? item.temp ?? 0),
+            temp: Number(item.temp ?? item.temperature ?? 0),
+            batteryLevel: item.batteryLevel !== undefined ? Number(item.batteryLevel) : (item.battery_level !== undefined && item.battery_level !== null ? Number(item.battery_level) : undefined),
+            fallDetected: Boolean(item.fallDetected ?? item.fall_detected ?? false),
+            time: item.time || new Date(parsedTs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            recordedAt: parsedTs,
+            isSimulated: Boolean(item.isSimulated ?? item.is_simulated ?? false)
+          }
+        })
       }
     } catch (err) {
       console.warn('[PatientsService] Error consultando telemetría fisiológica general:', err)

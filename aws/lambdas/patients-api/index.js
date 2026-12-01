@@ -1741,11 +1741,11 @@ exports.handler = async (event) => {
         }
 
         if (range === 'hoy') {
-          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= CURRENT_DATE";
+          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= NOW() - INTERVAL '24 hours'";
         } else if (range === 'semana') {
-          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= CURRENT_DATE - INTERVAL '7 days'";
+          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= NOW() - INTERVAL '7 days'";
         } else if (range === 'mes') {
-          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= CURRENT_DATE - INTERVAL '30 days'";
+          sql += " AND COALESCE(cm.measured_at, cm.recorded_at) >= NOW() - INTERVAL '30 days'";
         }
 
         sql += ` ORDER BY COALESCE(cm.measured_at, cm.recorded_at) DESC LIMIT ${limit};`;
@@ -1785,7 +1785,11 @@ exports.handler = async (event) => {
         const parsedTemp = (body.temperature !== undefined && body.temperature !== null && body.temperature !== '')
           ? Number(body.temperature)
           : null;
-        const measuredTime = body.timestamp ? new Date(body.timestamp) : new Date();
+        let rawTs = body.timestamp ? Number(body.timestamp) : Date.now();
+        if (isNaN(rawTs) || rawTs <= 0) rawTs = Date.now();
+        else if (rawTs >= 1e9 && rawTs < 1e12) rawTs = rawTs * 1000;
+        else if (rawTs < 1577836800000 || rawTs > Date.now() + 86400000) rawTs = Date.now();
+        const measuredTime = new Date(rawTs);
 
         const values = [
           resolvedPatientId,
@@ -1801,6 +1805,13 @@ exports.handler = async (event) => {
           VALUES ($1, $2, $3, $4, $5, $6, $6)
           RETURNING *;
         `, values);
+
+        if (body.deviceId) {
+          await db.query(
+            'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP WHERE device_id = $1;',
+            [body.deviceId.trim()]
+          ).catch(() => {});
+        }
 
         return response(201, insRes.rows[0]);
       }

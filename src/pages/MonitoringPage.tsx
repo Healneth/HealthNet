@@ -31,9 +31,9 @@ interface HistoricalData {
 
 export default function MonitoringPage() {
   const { user } = useAuth()
-  const rawDevices = useDeviceStore(s => Object.values(s.devices))
   const rawAlerts = useDeviceStore(s => s.alerts)
   const devicesMap = useDeviceStore(s => s.devices)
+  const rawDevices = useMemo(() => Object.values(devicesMap), [devicesMap])
 
   // Reconciliación de alertas para asegurar que todas las alertas del pulsador o biométricas se reflejen
   const allAlerts = useMemo(() => {

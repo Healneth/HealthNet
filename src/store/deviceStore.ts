@@ -38,6 +38,7 @@ interface DeviceStore {
 
   // Actions
   loadPatientsFromDb: () => Promise<void>
+  syncMeasurementsFromDb: () => Promise<void>
   addAlert: (alert: Alert) => void
   upsertTelemetry: (data: DeviceTelemetry) => void
   acknowledgeAlert: (alertId: string) => void
@@ -1024,8 +1025,124 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
         return { devices: updatedDevices, alerts: mergedAlerts }
       })
+
+      // Hidratar también las mediciones más recientes almacenadas en RDS
+      await useDeviceStore.getState().syncMeasurementsFromDb()
     } catch (err) {
       console.error('[Store] Error cargando pacientes de la BD:', err)
+    }
+  },
+
+  syncMeasurementsFromDb: async () => {
+    try {
+      const measurements = await patientsService.getPhysiologicalMeasurements('hoy', 200)
+      if (!measurements || measurements.length === 0) return
+
+      set((state) => {
+        const deletedDevices = loadDeletedDevices()
+        const existingKeys = Object.keys(state.devices)
+        const byLowerKey = new Map<string, string>()
+        const byPatientId = new Map<string, string>()
+
+        existingKeys.forEach((k) => {
+          byLowerKey.set(k.trim().toLowerCase(), k)
+          const pid = state.devices[k]?.profile?.id || state.devices[k]?.profile?.patientId
+          if (pid) byPatientId.set(String(pid).toLowerCase(), k)
+        })
+
+        // Agrupar lecturas por dispositivo canónico
+        const grouped = new Map<string, DeviceTelemetry[]>()
+        measurements.forEach((m) => {
+          const rawDev = (m.deviceId || '').trim()
+          let targetKey = rawDev ? byLowerKey.get(rawDev.toLowerCase()) : undefined
+          if (!targetKey && m.patientId) {
+            targetKey = byPatientId.get(String(m.patientId).toLowerCase())
+          }
+          if (!targetKey || deletedDevices.includes(targetKey)) return
+
+          const dev = state.devices[targetKey]
+          if (!dev || dev.isArchived || dev.profile?.isArchived) return
+
+          const point: DeviceTelemetry = {
+            deviceId: targetKey,
+            patientName: dev.patientName,
+            timestamp: Number(m.recordedAt) || Date.now(),
+            heartRate: Number(m.heartRate ?? m.bpm ?? 0),
+            temperature: Number(m.temperature ?? m.temp ?? 0),
+            fallDetected: Boolean(m.fallDetected),
+            batteryLevel: m.batteryLevel ?? dev.latest?.batteryLevel ?? 100,
+            isSimulated: Boolean(m.isSimulated),
+          }
+
+          const arr = grouped.get(targetKey) || []
+          arr.push(point)
+          grouped.set(targetKey, arr)
+        })
+
+        if (grouped.size === 0) return state
+
+        let hasAnyChange = false
+        const updatedDevices = { ...state.devices }
+        const now = Date.now()
+
+        grouped.forEach((incomingPoints, devId) => {
+          const prev = updatedDevices[devId]
+          if (!prev) return
+
+          // Orden cronológico ascendente (más antiguo -> más reciente)
+          const sortedIncoming = [...incomingPoints].sort((a, b) => a.timestamp - b.timestamp)
+          const newestIncoming = sortedIncoming[sortedIncoming.length - 1]
+          if (!newestIncoming) return
+
+          // Fusionar historial deduplicando por cercanía temporal (1s) y mismos valores
+          const combined = [...(prev.history || [])]
+          let addedNewPoint = false
+
+          sortedIncoming.forEach((pt) => {
+            const exists = combined.some(
+              (ex) =>
+                Math.abs(ex.timestamp - pt.timestamp) < 1000 &&
+                ex.heartRate === pt.heartRate &&
+                Number(ex.temperature).toFixed(1) === Number(pt.temperature).toFixed(1)
+            )
+            if (!exists) {
+              combined.push(pt)
+              addedNewPoint = true
+            }
+          })
+
+          combined.sort((a, b) => a.timestamp - b.timestamp)
+          const trimmedHistory = combined.slice(-THRESHOLDS.HISTORY_SIZE)
+
+          const prevLatestTs = prev.latest?.timestamp || 0
+          const shouldReplaceLatest = !prev.latest || newestIncoming.timestamp >= prevLatestTs
+          const effectiveLatest = shouldReplaceLatest ? newestIncoming : prev.latest
+          const effectiveLastSeen = Math.max(prev.lastSeen || 0, effectiveLatest?.timestamp || 0)
+          const isRecent = now - effectiveLastSeen <= 3 * 60 * 1000
+          const effectiveConnected = isRecent ? true : prev.connected
+
+          if (
+            addedNewPoint ||
+            effectiveLastSeen !== prev.lastSeen ||
+            effectiveConnected !== prev.connected ||
+            effectiveLatest?.heartRate !== prev.latest?.heartRate ||
+            effectiveLatest?.temperature !== prev.latest?.temperature
+          ) {
+            hasAnyChange = true
+            updatedDevices[devId] = {
+              ...prev,
+              connected: effectiveConnected,
+              lastSeen: effectiveLastSeen,
+              latest: effectiveLatest,
+              history: trimmedHistory,
+            }
+          }
+        })
+
+        return hasAnyChange ? { devices: updatedDevices } : state
+      })
+    } catch (err) {
+      console.warn('[Store] Error sincronizando mediciones desde RDS:', err)
     }
   },
 
@@ -1055,35 +1172,58 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
   },
 
   upsertTelemetry: (data) => {
-    // Validar y sanitizar timestamp para evitar RangeError (ej. si el ESP32 no tiene NTP activo y manda -1 o desborda)
+    // Validar y sanitizar timestamp para evitar fechas de 1970 (ej. si el ESP32 no tiene NTP activo y manda segundos desde arranque)
     let ts = Number(data.timestamp)
-    if (isNaN(ts) || ts <= 0 || ts > 8.64e15) {
+    if (isNaN(ts) || ts <= 0) {
+      ts = Date.now()
+    } else if (ts >= 1e9 && ts < 1e12) {
+      ts = ts * 1000
+    } else if (ts < 1577836800000 || ts > Date.now() + 86400000) {
       ts = Date.now()
     }
-    data.timestamp = ts
+    const cleanIncomingId = String(data.deviceId || '').trim()
+    if (!cleanIncomingId) return
+
+    const normalizedData: DeviceTelemetry = {
+      ...data,
+      deviceId: cleanIncomingId,
+      timestamp: ts,
+      heartRate: Number.isFinite(Number(data.heartRate)) ? Number(data.heartRate) : 0,
+      temperature: Number.isFinite(Number(data.temperature)) ? Number(data.temperature) : 0,
+    }
 
     // 1. Si el dispositivo fue eliminado definitivamente, rechazar telemetría y apagar simulador
     const deletedDevices = loadDeletedDevices()
-    if (deletedDevices.includes(data.deviceId)) {
+    if (deletedDevices.some(id => id.toLowerCase() === cleanIncomingId.toLowerCase())) {
       try {
-        simulatorService.stopDevice(data.deviceId)
-        simulatorService.removeDevice(data.deviceId)
+        simulatorService.stopDevice(cleanIncomingId)
+        simulatorService.removeDevice(cleanIncomingId)
       } catch {}
       return
     }
 
     set((state) => {
-      const prev = state.devices[data.deviceId]
+      // Resolver clave canónica de dispositivo (tolerante a mayúsculas/minúsculas)
+      const canonicalDeviceId =
+        state.devices[cleanIncomingId]
+          ? cleanIncomingId
+          : (Object.keys(state.devices).find(k => k.trim().toLowerCase() === cleanIncomingId.toLowerCase()) || cleanIncomingId)
+
+      normalizedData.deviceId = canonicalDeviceId
+      const prev = state.devices[canonicalDeviceId]
       
       // Carga o inicializa perfil y configuración del paciente
       const settingsMap = loadSettingsMap()
-      let settings = settingsMap[data.deviceId]
+      const settingsKey = settingsMap[canonicalDeviceId]
+        ? canonicalDeviceId
+        : Object.keys(settingsMap).find(k => k.trim().toLowerCase() === canonicalDeviceId.toLowerCase())
+      let settings = settingsKey ? settingsMap[settingsKey] : undefined
 
       // 2. Si el paciente está archivado, el dispositivo está "apagado" y deja de registrar telemetría
       const isArchived = Boolean(prev?.isArchived || prev?.profile?.isArchived || settings?.profile?.isArchived)
       if (isArchived) {
         try {
-          simulatorService.stopDevice(data.deviceId)
+          simulatorService.stopDevice(canonicalDeviceId)
         } catch {}
         return state
       }
@@ -1094,36 +1234,36 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
           profile: prev.profile,
           config: prev.config
         }
-        settingsMap[data.deviceId] = settings
+        settingsMap[canonicalDeviceId] = settings
         saveSettingsMap(settingsMap)
       } else if (!settings && !prev) {
         // Dispositivo desconocido o eliminado: descartar telemetría para evitar que aparezca de nuevo
         return state
       } else if (!settings) {
         settings = {
-          profile: createDefaultProfile(data.patientName || data.deviceId),
+          profile: createDefaultProfile(normalizedData.patientName || canonicalDeviceId),
           config: { ...DEFAULT_CONFIG }
         }
-        settingsMap[data.deviceId] = settings
+        settingsMap[canonicalDeviceId] = settings
         saveSettingsMap(settingsMap)
 
         // Registrar paciente nuevo en la base de datos de manera asíncrona
-        patientsService.savePatient(data.deviceId, settings.profile, settings.config)
+        patientsService.savePatient(canonicalDeviceId, settings.profile, settings.config)
           .catch(err => console.error('[Store] Error al auto-registrar paciente nuevo en BD:', err))
-      } else if (data.isSimulated && data.patientName && settings.profile.name !== data.patientName) {
+      } else if (normalizedData.isSimulated && normalizedData.patientName && settings.profile.name !== normalizedData.patientName) {
         // Regla de Oro: Solo actualizar nombre dinámicamente si es un brazalete de prueba dentro del simulador.
         // Si es un dispositivo real conectado a AWS IoT, los datos registrados en la BD tienen prioridad absoluta y no se falsifican.
-        settings.profile.name = data.patientName
-        settingsMap[data.deviceId] = settings
+        settings.profile.name = normalizedData.patientName
+        settingsMap[canonicalDeviceId] = settings
         saveSettingsMap(settingsMap)
 
-        patientsService.savePatient(data.deviceId, settings.profile, settings.config)
+        patientsService.savePatient(canonicalDeviceId, settings.profile, settings.config)
           .catch(err => console.error('[Store] Error al actualizar nombre de paciente en la BD:', err))
       }
 
-      const patientName = settings.profile.name || data.patientName || data.deviceId
+      const patientName = settings.profile.name || normalizedData.patientName || canonicalDeviceId
       const assignedNurseName = settings.profile.assignedNurseName || prev?.profile?.assignedNurseName
-      const newAlerts = detectAlerts(prev, data, settings.config, patientName, assignedNurseName)
+      const newAlerts = detectAlerts(prev, normalizedData, settings.config, patientName, assignedNurseName)
       
       // Guardar nuevas alertas en la base de datos de manera asíncrona
       newAlerts.forEach(alert => {
@@ -1132,25 +1272,25 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       })
 
       // Si es un dispositivo físico real (no simulado), persistir la medición en AWS RDS (clinical_measurements)
-      if (!data.isSimulated) {
-        patientsService.saveMeasurement(data.deviceId, {
-          heartRate: data.heartRate,
-          temperature: data.temperature,
-          timestamp: data.timestamp,
+      if (!normalizedData.isSimulated) {
+        patientsService.saveMeasurement(canonicalDeviceId, {
+          heartRate: normalizedData.heartRate,
+          temperature: normalizedData.temperature,
+          timestamp: normalizedData.timestamp,
         }).catch(err => console.warn('[Store] Medición clínica guardada localmente (esperando reconexión RDS):', err))
       }
 
       const history = [
         ...(prev?.history ?? []),
-        data,
+        normalizedData,
       ].slice(-THRESHOLDS.HISTORY_SIZE)
 
       const device: DeviceState = {
-        deviceId: data.deviceId,
+        deviceId: canonicalDeviceId,
         patientName: patientName,
         connected: true,
-        lastSeen: data.timestamp,
-        latest: data,
+        lastSeen: normalizedData.timestamp,
+        latest: normalizedData,
         history,
         alerts: [...(prev?.alerts ?? []), ...newAlerts],
         profile: settings.profile,
@@ -1163,7 +1303,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       }
 
       return {
-        devices: { ...state.devices, [data.deviceId]: device },
+        devices: { ...state.devices, [canonicalDeviceId]: device },
         alerts: updatedAlerts,
       }
     })

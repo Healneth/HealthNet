@@ -49,6 +49,7 @@ export default function App() {
   const auth = useAuthState()
   const theme = useDeviceStore(s => s.theme)
   const loadPatientsFromDb = useDeviceStore(s => s.loadPatientsFromDb)
+  const syncMeasurementsFromDb = useDeviceStore(s => s.syncMeasurementsFromDb)
 
   // Listen to global theme change and apply dark class to document
   useEffect(() => {
@@ -63,30 +64,61 @@ export default function App() {
     if (auth.loading) return
 
     let active = true
+    let measurementsTimer: ReturnType<typeof setInterval> | null = null
+    let catalogTimer: ReturnType<typeof setInterval> | null = null
+
+    const initIot = async () => {
+      try {
+        const creds = await getCredentials()
+        if (active) {
+          await iotService.connect(creds, getCredentials)
+        }
+      } catch (err) {
+        console.error('[App] Error conectando a IoT:', err)
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      if (!active || document.hidden) return
+      syncMeasurementsFromDb()
+      if (!iotService.isConnected()) {
+        initIot()
+      }
+    }
 
     if (auth.user) {
-      // Cargar pacientes desde la Base de Datos al iniciar sesión
+      // 1. Cargar catálogo de pacientes, alertas y mediciones recientes desde RDS
       loadPatientsFromDb()
 
-      const initIot = async () => {
-        try {
-          const creds = await getCredentials()
-          if (active) {
-            await iotService.connect(creds)
-          }
-        } catch (err) {
-          console.error('[App] Error conectando a IoT:', err)
-        }
-      }
+      // 2. Conectar a AWS IoT Core (WebSocket MQTT) con proveedor de credenciales para renovación SigV4
       initIot()
+
+      // 3. Sincronización automática en vivo cada 4s (respaldo de tiempo real ante cortes MQTT o ingesta directa a RDS)
+      measurementsTimer = setInterval(() => {
+        if (active && !document.hidden) {
+          syncMeasurementsFromDb()
+        }
+      }, 4000)
+
+      // 4. Sincronización de alertas, tickets y pacientes cada 30s
+      catalogTimer = setInterval(() => {
+        if (active && !document.hidden) {
+          loadPatientsFromDb()
+        }
+      }, 30000)
+
+      document.addEventListener('visibilitychange', handleVisibilityChange)
     } else {
       iotService.disconnect()
     }
 
     return () => {
       active = false
+      if (measurementsTimer) clearInterval(measurementsTimer)
+      if (catalogTimer) clearInterval(catalogTimer)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [auth.user, auth.loading, loadPatientsFromDb])
+  }, [auth.user, auth.loading, loadPatientsFromDb, syncMeasurementsFromDb])
 
   return (
     <AuthContext.Provider value={auth}>
