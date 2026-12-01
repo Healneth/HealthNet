@@ -938,15 +938,15 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
         patientsService.getTickets()
       ])
 
-      // Consolidar alertas y tickets remotos sin duplicar folios ni IDs
-      const allRemoteAlerts = [...dbAlerts]
-      dbTickets.forEach(t => {
-        const exists = allRemoteAlerts.some(a =>
-          (t.eventId && a.eventId === t.eventId) ||
-          (t.folio && a.folio === t.folio) ||
-          a.id === t.id
+      // Consolidar tickets y alertas remotos dando PRIORIDAD a dbTickets (que incluye notes, transfers, activityLog y status actualizado)
+      const allRemoteAlerts = [...dbTickets]
+      dbAlerts.forEach(a => {
+        const exists = allRemoteAlerts.some(t =>
+          (a.eventId && t.eventId === a.eventId) ||
+          (a.folio && t.folio === a.folio) ||
+          t.id === a.id
         )
-        if (!exists) allRemoteAlerts.unshift(t)
+        if (!exists) allRemoteAlerts.push(a)
       })
       
       // Si la API remota no devolvió registros (modo local o API en despliegue), preservar estado local sin vaciar nada
@@ -957,6 +957,15 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       set((state) => {
         const deletedDevices = loadDeletedDevices()
         const updatedDevices = { ...state.devices }
+
+        const mergeRemoteAlert = (localA: Alert, dbA: Alert): Alert => ({
+          ...localA,
+          ...dbA,
+          notes: (dbA.notes && dbA.notes.length > 0) ? dbA.notes : (localA.notes || []),
+          transfers: (dbA.transfers && dbA.transfers.length > 0) ? dbA.transfers : (localA.transfers || []),
+          activityLog: (dbA.activityLog && dbA.activityLog.length > 0) ? dbA.activityLog : (localA.activityLog || []),
+          trackingHistory: (dbA.trackingHistory && dbA.trackingHistory.length > 0) ? dbA.trackingHistory : (localA.trackingHistory || []),
+        })
 
         // Si llegaron pacientes de la BD remota, sincronizar catálogo
         if (patients.length > 0) {
@@ -983,7 +992,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
                 a.id === dbA.id
               )
               if (idx >= 0) {
-                mergedDevAlerts[idx] = { ...mergedDevAlerts[idx], ...dbA }
+                mergedDevAlerts[idx] = mergeRemoteAlert(mergedDevAlerts[idx], dbA)
               } else {
                 mergedDevAlerts.unshift(dbA)
               }
@@ -1015,7 +1024,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
               a.id === dbA.id
             )
             if (idx >= 0) {
-              mergedAlerts[idx] = { ...mergedAlerts[idx], ...dbA }
+              mergedAlerts[idx] = mergeRemoteAlert(mergedAlerts[idx], dbA)
             } else {
               mergedAlerts.unshift(dbA)
             }

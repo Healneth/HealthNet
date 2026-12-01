@@ -642,7 +642,7 @@ async function updateAlertSafe(db, identifier, newStatus, isAcknowledged = false
   const idPlaceholder = `$${values.length}`;
   const sql = `
     UPDATE alerts SET ${setParts.join(', ')}
-    WHERE id::text = ${idPlaceholder} OR folio = ${idPlaceholder}
+    WHERE id::text = ${idPlaceholder}::text OR folio::text = ${idPlaceholder}::text
     RETURNING *;
   `;
 
@@ -654,7 +654,7 @@ async function updateAlertSafe(db, identifier, newStatus, isAcknowledged = false
       try {
         await db.query(`
           INSERT INTO alert_tracking (alert_id, user_id, status_changed_to, status, action_notes, notes)
-          VALUES ($1, $2, $3, $3, $4, $4);
+          VALUES ($1, $2, $3::varchar, $3::varchar, $4::text, $4::text);
         `, [alertRecord.id, userId, newStatus, notes || `Estado actualizado a ${newStatus}`]).catch(() => {});
       } catch (trackErr) {
         // Ignorar error secundario de tracking
@@ -1118,7 +1118,7 @@ async function processTelemetryEvent(db, payload) {
         const recentDup = await db.query(`
           SELECT id FROM alerts
           WHERE patient_id = $1
-            AND (type = $2 OR alert_type = $2)
+            AND (type::text = $2::text OR alert_type::text = $2::text)
             AND created_at >= NOW() - INTERVAL '5 minutes'
           LIMIT 1;
         `, [resolvedPatientId, cand.type]).catch(() => ({ rows: [] }));
@@ -1756,7 +1756,7 @@ exports.handler = async (event) => {
         }
 
         const tRes = await db.query(
-          'SELECT id, folio, assigned_nurse_id FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          'SELECT id, folio, assigned_nurse_id FROM tickets WHERE id::text = $1::text OR folio::text = $1::text OR alert_id::text = $1::text LIMIT 1;',
           [paramId]
         );
         if (tRes.rows.length === 0) {
@@ -1791,7 +1791,7 @@ exports.handler = async (event) => {
         const authorRole = body.userRole || callerRole || 'nurse';
 
         const tRes = await db.query(
-          'SELECT id, folio, alert_id, assigned_nurse_id FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          'SELECT id, folio, alert_id, assigned_nurse_id FROM tickets WHERE id::text = $1::text OR folio::text = $1::text OR alert_id::text = $1::text LIMIT 1;',
           [paramId]
         );
         if (tRes.rows.length === 0) {
@@ -1808,12 +1808,12 @@ exports.handler = async (event) => {
 
         const upd = await db.query(`
           UPDATE tickets SET
-            status = $1,
-            resolution_notes = COALESCE($2, resolution_notes),
-            completed_at = CASE WHEN $1 = 'completado' THEN CURRENT_TIMESTAMP ELSE completed_at END,
-            completed_by_user_id = CASE WHEN $1 = 'completado' THEN $3 ELSE completed_by_user_id END,
+            status = $1::varchar,
+            resolution_notes = COALESCE($2::text, resolution_notes),
+            completed_at = CASE WHEN $1::text = 'completado' THEN CURRENT_TIMESTAMP ELSE completed_at END,
+            completed_by_user_id = CASE WHEN $1::text = 'completado' THEN $3::uuid ELSE completed_by_user_id END,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id = $4
+          WHERE id = $4::uuid
           RETURNING *;
         `, [newStatus, resNotes, resolvedAuthorId, ticketUuid]);
 
@@ -1859,7 +1859,7 @@ exports.handler = async (event) => {
         const { toNurseId, toShiftType, reason } = body;
         const cleanReason = (reason || 'Transferencia de turno asistencial').toString().trim();
         const tckRes = await db.query(
-          'SELECT * FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          'SELECT * FROM tickets WHERE id::text = $1::text OR folio::text = $1::text OR alert_id::text = $1::text LIMIT 1;',
           [paramId]
         );
         if (tckRes.rows.length === 0) {
@@ -2010,12 +2010,12 @@ exports.handler = async (event) => {
 
         const updUser = await db.query(`
           UPDATE users SET
-            is_active = $1,
-            suspended_at = CASE WHEN $1 = FALSE THEN CURRENT_TIMESTAMP ELSE NULL END,
-            suspended_by = CASE WHEN $1 = FALSE THEN $2 ELSE NULL END,
-            suspended_reason = CASE WHEN $1 = FALSE THEN $3 ELSE NULL END,
+            is_active = $1::boolean,
+            suspended_at = CASE WHEN $1::boolean = FALSE THEN CURRENT_TIMESTAMP ELSE NULL END,
+            suspended_by = CASE WHEN $1::boolean = FALSE THEN $2::varchar ELSE NULL END,
+            suspended_reason = CASE WHEN $1::boolean = FALSE THEN $3::text ELSE NULL END,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id::text = $4 OR email = $4
+          WHERE id::text = $4::text OR email::text = $4::text
           RETURNING id, role_id, email, full_name, phone_number, is_active, suspended_at, suspended_by, suspended_reason;
         `, [isActive, byWho, reason, paramId]);
 
@@ -2166,7 +2166,7 @@ exports.handler = async (event) => {
             suspended_by = CASE WHEN $5::boolean = FALSE THEN $6 WHEN $5::boolean = TRUE THEN NULL ELSE suspended_by END,
             suspended_reason = CASE WHEN $5::boolean = FALSE THEN $7 WHEN $5::boolean = TRUE THEN NULL ELSE suspended_reason END,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id::text = $8 OR email = $8
+          WHERE id::text = $8::text OR email::text = $8::text
           RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift, suspended_at, suspended_by, suspended_reason;
         `, [
           fullName || null,
@@ -2492,7 +2492,7 @@ exports.handler = async (event) => {
             withdrawn_at = CURRENT_TIMESTAMP,
             withdrawn_reason = $1,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id::text = $2 OR patient_id = $2
+          WHERE id::text = $2::text OR patient_id::text = $2::text
           RETURNING *;
         `, [reason, paramId]);
 

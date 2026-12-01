@@ -350,7 +350,8 @@ class PatientsService {
     try {
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets`, {
         method: 'GET',
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
+        cache: 'no-store',
       })
 
       if (!response.ok) {
