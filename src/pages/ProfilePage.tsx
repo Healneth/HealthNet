@@ -400,7 +400,7 @@ export default function ProfilePage() {
     setViewMode('profile')
   }
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedId) return
     if (isArchived) {
@@ -408,32 +408,36 @@ export default function ProfilePage() {
       return
     }
 
-    if (isNurse) {
-      // Enfermero actualiza únicamente peso y estatura autorizados
-      updateDeviceProfile(selectedId, {
-        weight: profileForm.weight,
-        height: profileForm.height,
-      })
-    } else if (isAdmin) {
-      // Administrador actualiza datos personales, contacto y ubicación física
-      updateDeviceProfile(selectedId, {
-        name: profileForm.name,
-        age: profileForm.age,
-        gender: profileForm.gender,
-        phone: profileForm.phone,
-        emergencyContactName: profileForm.emergencyContactName,
-        emergencyContactPhone: profileForm.emergencyContactPhone,
-        emergencyContact: `${profileForm.emergencyContactName} (${profileForm.emergencyContactPhone})`,
-        roomNumber: profileForm.roomNumber,
-        floor: profileForm.floor,
-      })
-    } else {
-      // Doctor u otros roles: solo lectura de datos personales y fisiológicos
-      return
-    }
+    try {
+      if (isNurse) {
+        // Enfermero actualiza únicamente peso y estatura autorizados
+        await updateDeviceProfile(selectedId, {
+          weight: profileForm.weight,
+          height: profileForm.height,
+        })
+      } else if (isAdmin) {
+        // Administrador actualiza datos personales, contacto y ubicación física
+        await updateDeviceProfile(selectedId, {
+          name: profileForm.name,
+          age: profileForm.age,
+          gender: profileForm.gender,
+          phone: profileForm.phone,
+          emergencyContactName: profileForm.emergencyContactName,
+          emergencyContactPhone: profileForm.emergencyContactPhone,
+          emergencyContact: `${profileForm.emergencyContactName} (${profileForm.emergencyContactPhone})`,
+          roomNumber: profileForm.roomNumber,
+          floor: profileForm.floor,
+        })
+      } else {
+        // Doctor u otros roles: solo lectura de datos personales y fisiológicos
+        return
+      }
 
-    setProfileSuccess(true)
-    setTimeout(() => setProfileSuccess(false), 3000)
+      setProfileSuccess(true)
+      setTimeout(() => setProfileSuccess(false), 3000)
+    } catch (err) {
+      console.error('[ProfilePage] Error guardando perfil en BD:', err)
+    }
   }
 
   const handleSaveConfig = async (e: React.FormEvent) => {

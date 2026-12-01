@@ -55,7 +55,7 @@ try {
 
 const REGION = process.env.AWS_REGION || 'us-west-1';
 const USER_POOL_ID = process.env.COGNITO_USER_POOL_ID || 'us-west-1_pGyxBNhWT';
-const SES_SOURCE_EMAIL = process.env.SES_SOURCE_EMAIL || 'notificaciones@healthnet.click';
+const SES_SOURCE_EMAIL = process.env.SES_SOURCE_EMAIL || 'healthnetnoreply@gmail.com';
 
 const cognitoClient = CognitoIdentityProviderClient ? new CognitoIdentityProviderClient({ region: REGION }) : null;
 const sesClient = SESClient ? new SESClient({ region: REGION }) : null;
@@ -409,6 +409,10 @@ async function ensureSchemaCompatibility(db) {
       ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_criticality_check;
       ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_type_check;
 
+      -- Columnas adicionales de ficha clínica en patients
+      ALTER TABLE patients ADD COLUMN IF NOT EXISTS age VARCHAR(20);
+      ALTER TABLE patients ADD COLUMN IF NOT EXISTS phone VARCHAR(30);
+
       -- Relajar somatometría en patients
       ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_height_cm_check;
       ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_weight_kg_check;
@@ -473,7 +477,7 @@ async function seedCognitoDefaults() {
           Username: acc.email,
           Password: acc.password,
           Permanent: true,
-        })), 2500, 'Cognito seed pw timeout').catch(() => {});
+        })), 2500, 'Cognito seed pw timeout').catch(() => { });
       }
     } catch (e) {
       // Si ya existe en Cognito (UsernameExistsException), se respeta su contraseña actual
@@ -655,7 +659,7 @@ async function updateAlertSafe(db, identifier, newStatus, isAcknowledged = false
         await db.query(`
           INSERT INTO alert_tracking (alert_id, user_id, status_changed_to, status, action_notes, notes)
           VALUES ($1, $2, $3::varchar, $3::varchar, $4::text, $4::text);
-        `, [alertRecord.id, userId, newStatus, notes || `Estado actualizado a ${newStatus}`]).catch(() => {});
+        `, [alertRecord.id, userId, newStatus, notes || `Estado actualizado a ${newStatus}`]).catch(() => { });
       } catch (trackErr) {
         // Ignorar error secundario de tracking
       }
@@ -967,7 +971,7 @@ async function processTelemetryEvent(db, payload) {
     await db.query(
       'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP, patient_id = COALESCE(patient_id, $2) WHERE device_id = $1;',
       [cleanDeviceId, resolvedPatientId]
-    ).catch(() => {});
+    ).catch(() => { });
   } else {
     // Verificar si el paciente ya tiene otro brazalete vinculado (para no violar UNIQUE patient_id)
     const patHasBracelet = await db.query(
@@ -980,13 +984,13 @@ async function processTelemetryEvent(db, payload) {
         INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
         VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
-      `, [cleanDeviceId, resolvedPatientId]).catch(() => {});
+      `, [cleanDeviceId, resolvedPatientId]).catch(() => { });
     } else {
       await db.query(`
         INSERT INTO bracelets (device_id, patient_id, status, last_sync_at)
         VALUES ($1, NULL, 'DISPONIBLE', CURRENT_TIMESTAMP)
         ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
-      `, [cleanDeviceId]).catch(() => {});
+      `, [cleanDeviceId]).catch(() => { });
     }
   }
 
@@ -1046,16 +1050,16 @@ async function processTelemetryEvent(db, payload) {
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
         RETURNING *;
       `, [
-        resolvedPatientId,
-        cleanDeviceId,
-        parsedHr,
-        parsedTemp,
-        fallDetected,
-        emergencyPressed,
-        isSimulated,
-        parsedBat,
-        measuredTime,
-      ]);
+      resolvedPatientId,
+      cleanDeviceId,
+      parsedHr,
+      parsedTemp,
+      fallDetected,
+      emergencyPressed,
+      isSimulated,
+      parsedBat,
+      measuredTime,
+    ]);
 
   // Evaluar umbrales clínicos del paciente y crear alerta + ticket automático (con deduplicación de 5 min)
   const triggeredAlerts = [];
@@ -1170,7 +1174,7 @@ async function processTelemetryEvent(db, payload) {
               pat.assigned_nurse_id || null,
               pat.assigned_nurse_name || null,
               !pat.assigned_nurse_id,
-            ]).catch(() => {});
+            ]).catch(() => { });
           }
         }
       }
@@ -1290,14 +1294,17 @@ exports.handler = async (event) => {
   const db = await pool.connect();
   try {
     await ensureSchemaCompatibility(db);
-    seedCognitoDefaults().catch(() => {});
+    seedCognitoDefaults().catch(() => { });
 
     // =========================================================================
     // 1. RUTAS DE PACIENTES (/patients)
     // =========================================================================
     if (rootResource === 'patients') {
       if (paramId && subAction === 'archive' && (method === 'PUT' || method === 'POST')) {
-        const resolvedId = await resolvePatientUuid(db, paramId);
+        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id || paramId);
+        if (!resolvedId) {
+          resolvedId = await resolvePatientUuid(db, paramId);
+        }
         if (!resolvedId) {
           return response(404, { message: `No se encontró paciente asociado a ${paramId}.` });
         }
@@ -1320,7 +1327,7 @@ exports.handler = async (event) => {
         await db.query(`
           INSERT INTO audit_log (user_id, user_email, user_role, action, entity_type, entity_id, details)
           VALUES ($1, $2, $3, 'ARCHIVE_PATIENT', 'patient', $4, $5);
-        `, [callerUserId, callerEmail, callerRole, resolvedId, `Archivo asistencial por ${callerEmail}: ${reason}`]).catch(() => {});
+        `, [callerUserId, callerEmail, callerRole, resolvedId, `Archivo asistencial por ${callerEmail}: ${reason}`]).catch(() => { });
 
         return response(200, {
           success: true,
@@ -1330,7 +1337,10 @@ exports.handler = async (event) => {
       }
 
       if (paramId && subAction === 'unarchive' && (method === 'PUT' || method === 'POST')) {
-        const resolvedId = await resolvePatientUuid(db, paramId);
+        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id || paramId);
+        if (!resolvedId) {
+          resolvedId = await resolvePatientUuid(db, paramId);
+        }
         if (!resolvedId) {
           return response(404, { message: `No se encontró paciente asociado a ${paramId}.` });
         }
@@ -1355,6 +1365,8 @@ exports.handler = async (event) => {
           SELECT
             p.id,
             p.full_name,
+            p.age,
+            p.phone,
             p.birth_date,
             p.gender,
             p.height_cm,
@@ -1396,7 +1408,8 @@ exports.handler = async (event) => {
         await db.query('BEGIN');
 
         const initialTarget = paramId || body.id || body.patientId || body.patient_id || null;
-        const targetDeviceId = (body.deviceId || body.device_id || '').toString().trim();
+        const rawDeviceId = (body.deviceId || body.device_id || '').toString().trim();
+        const targetDeviceId = (rawDeviceId && rawDeviceId.toUpperCase() !== 'SIN-BRAZALETE') ? rawDeviceId : '';
         const patientFullName = (body.fullName || body.full_name || body.name || '').trim();
 
         let resolvedPatientId = await resolvePatientUuid(db, initialTarget, patientFullName);
@@ -1411,6 +1424,44 @@ exports.handler = async (event) => {
         const parseWeight = hasNurseWeight ? parseSomatometry(rawNurseWeight) : null;
         const parseHeight = hasNurseHeight ? parseSomatometry(rawNurseHeight) : null;
 
+        const hasThresholdsPayload = (
+          body.hrMin !== undefined ||
+          body.hrMax !== undefined ||
+          body.tempMax !== undefined ||
+          body.notificationsActive !== undefined ||
+          body.watchTheme !== undefined
+        );
+
+        const upsertThresholds = async (patId) => {
+          if (!hasThresholdsPayload) return;
+          const parsedHrMin = body.hrMin !== undefined && body.hrMin !== '' ? parseInt(body.hrMin, 10) : null;
+          const parsedHrMax = body.hrMax !== undefined && body.hrMax !== '' ? parseInt(body.hrMax, 10) : null;
+          const parsedTempMax = body.tempMax !== undefined && body.tempMax !== '' ? parseFloat(body.tempMax) : null;
+          const parsedNotif = body.notificationsActive !== undefined ? Boolean(body.notificationsActive) : null;
+          const parsedTheme = body.watchTheme || null;
+
+          await db.query(`
+            INSERT INTO patient_thresholds (patient_id, hr_min, hr_max, temp_max, notifications_active, watch_theme, updated_at)
+            VALUES ($1, COALESCE($2::int, 50), COALESCE($3::int, 110), COALESCE($4::numeric, 38.0), COALESCE($5::boolean, TRUE), COALESCE($6::varchar, 'dark'), CURRENT_TIMESTAMP)
+            ON CONFLICT (patient_id) DO UPDATE SET
+              hr_min = COALESCE($2::int, patient_thresholds.hr_min),
+              hr_max = COALESCE($3::int, patient_thresholds.hr_max),
+              temp_max = COALESCE($4::numeric, patient_thresholds.temp_max),
+              notifications_active = COALESCE($5::boolean, patient_thresholds.notifications_active),
+              watch_theme = COALESCE($6::varchar, patient_thresholds.watch_theme),
+              updated_at = CURRENT_TIMESTAMP;
+          `, [
+            patId,
+            Number.isFinite(parsedHrMin) ? parsedHrMin : null,
+            Number.isFinite(parsedHrMax) ? parsedHrMax : null,
+            Number.isFinite(parsedTempMax) ? parsedTempMax : null,
+            parsedNotif,
+            parsedTheme,
+          ]);
+        };
+
+        const rawMedicalNotes = body.medicalNotes !== undefined ? body.medicalNotes : body.medical_notes;
+
         if (resolvedPatientId && isUuid(resolvedPatientId)) {
           // ACTUALIZACIÓN
           if (callerRole === 'nurse') {
@@ -1422,23 +1473,19 @@ exports.handler = async (event) => {
               WHERE id = $3;
             `, [parseWeight, parseHeight, resolvedPatientId]);
 
-            if (body.hrMin !== undefined || body.hrMax !== undefined || body.tempMax !== undefined) {
+            await upsertThresholds(resolvedPatientId);
+          } else if (callerRole === 'doctor') {
+            // Doctor: actualiza notas clínicas y umbrales fisiológicos (RBAC)
+            if (rawMedicalNotes !== undefined) {
               await db.query(`
-                INSERT INTO patient_thresholds (patient_id, hr_min, hr_max, temp_max, notifications_active)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (patient_id) DO UPDATE SET
-                  hr_min = COALESCE(EXCLUDED.hr_min, patient_thresholds.hr_min),
-                  hr_max = COALESCE(EXCLUDED.hr_max, patient_thresholds.hr_max),
-                  temp_max = COALESCE(EXCLUDED.temp_max, patient_thresholds.temp_max),
-                  notifications_active = COALESCE(EXCLUDED.notifications_active, patient_thresholds.notifications_active);
-              `, [
-                resolvedPatientId,
-                body.hrMin !== undefined ? parseInt(body.hrMin, 10) : 50,
-                body.hrMax !== undefined ? parseInt(body.hrMax, 10) : 110,
-                body.tempMax !== undefined ? parseFloat(body.tempMax) : 37.8,
-                body.notificationsActive !== undefined ? Boolean(body.notificationsActive) : true,
-              ]);
+                UPDATE patients SET
+                  medical_notes = $1,
+                  updated_at = CURRENT_TIMESTAMP
+                WHERE id = $2;
+              `, [rawMedicalNotes !== null ? String(rawMedicalNotes) : '', resolvedPatientId]);
             }
+
+            await upsertThresholds(resolvedPatientId);
           } else {
             // Administrador
             const isArchivedVal = body.isArchived !== undefined
@@ -1449,17 +1496,27 @@ exports.handler = async (event) => {
 
             const rawNurseId = body.assigned_nurse_id || body.assignedNurseId;
             const assignedNurseUuid = (rawNurseId && isUuid(rawNurseId)) ? rawNurseId.trim() : null;
+            const ageVal = body.age !== undefined && body.age !== null && String(body.age).trim() !== '' ? String(body.age).trim() : null;
+            const personalPhoneVal = body.phone !== undefined && body.phone !== null ? String(body.phone).trim() : null;
+            const emergencyPhoneVal = (body.contact_phone !== undefined && body.contact_phone !== null && String(body.contact_phone).trim() !== '')
+              ? String(body.contact_phone).trim()
+              : ((body.emergencyContactPhone !== undefined && body.emergencyContactPhone !== null && String(body.emergencyContactPhone).trim() !== '')
+                ? String(body.emergencyContactPhone).trim()
+                : null);
 
             await db.query(`
               UPDATE patients SET
                 full_name = COALESCE(NULLIF($1, ''), full_name),
+                age = COALESCE($13, age),
                 gender = COALESCE($2, gender),
+                phone = COALESCE($14, phone),
                 contact_name = COALESCE($3, contact_name),
                 contact_phone = COALESCE($4, contact_phone),
                 room_number = COALESCE($5, room_number),
                 floor = COALESCE($6, floor),
                 bed_number = COALESCE($12, bed_number),
                 assigned_nurse_id = COALESCE($7, assigned_nurse_id),
+                medical_notes = COALESCE($15, medical_notes),
                 is_archived = CASE WHEN $9::boolean IS NOT NULL THEN $9::boolean ELSE is_archived END,
                 is_active = CASE WHEN $9::boolean IS NOT NULL THEN NOT $9::boolean ELSE is_active END,
                 archived_at = CASE WHEN $9::boolean = TRUE THEN CURRENT_TIMESTAMP WHEN $9::boolean = FALSE THEN NULL ELSE archived_at END,
@@ -1471,7 +1528,7 @@ exports.handler = async (event) => {
               patientFullName,
               body.gender || null,
               body.contactName || body.contact_name || body.emergencyContact || null,
-              body.phone || body.contact_phone || null,
+              emergencyPhoneVal,
               body.roomNumber || body.room_number || null,
               body.floor || null,
               assignedNurseUuid,
@@ -1480,9 +1537,19 @@ exports.handler = async (event) => {
               archivedByVal,
               archivedReasonVal,
               body.bedNumber || body.bed_number || null,
+              ageVal,
+              personalPhoneVal,
+              rawMedicalNotes !== undefined ? (rawMedicalNotes !== null ? String(rawMedicalNotes) : '') : null,
             ]);
 
-            if (targetDeviceId) {
+            if (isArchivedVal === true) {
+              await db.query("UPDATE bracelets SET patient_id = NULL, status = 'DISPONIBLE' WHERE patient_id = $1;", [resolvedPatientId]);
+            } else if (targetDeviceId) {
+              // Liberar cualquier brazalete anterior del paciente para evitar colisión con UNIQUE(patient_id)
+              await db.query(
+                "UPDATE bracelets SET patient_id = NULL, status = 'DISPONIBLE' WHERE patient_id = $1 AND LOWER(device_id) <> LOWER($2);",
+                [resolvedPatientId, targetDeviceId]
+              );
               await db.query(`
                 INSERT INTO bracelets (device_id, patient_id, status, assigned_at)
                 VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP)
@@ -1519,21 +1586,27 @@ exports.handler = async (event) => {
           const initHeight = (body.height !== undefined || body.height_cm !== undefined)
             ? parseSomatometry(body.height !== undefined ? body.height : body.height_cm)
             : 0;
+          const initAge = body.age !== undefined && body.age !== null && String(body.age).trim() !== '' ? String(body.age).trim() : null;
+          const initPhone = body.phone !== undefined && body.phone !== null ? String(body.phone).trim() : '';
+          const initContactPhone = body.contact_phone || body.emergencyContactPhone || initPhone || '—';
 
           const insPatient = await db.query(`
             INSERT INTO patients (
-              full_name, gender, room_number, floor, bed_number, contact_name, contact_phone, assigned_nurse_id, weight_kg, height_cm
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+              full_name, age, gender, phone, room_number, floor, bed_number, contact_name, contact_phone, assigned_nurse_id, medical_notes, weight_kg, height_cm
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id;
           `, [
             patientFullName,
+            initAge,
             body.gender || 'Hombre',
+            initPhone,
             body.roomNumber || body.room_number || 'Hab. 101',
             body.floor || 'Piso 1',
             body.bedNumber || body.bed_number || 'Cama 1',
             body.contactName || body.contact_name || body.emergencyContact || 'Familiar Responsable',
-            body.phone || body.contact_phone || '—',
+            initContactPhone,
             assignedNurseUuid,
+            rawMedicalNotes !== undefined && rawMedicalNotes !== null ? String(rawMedicalNotes) : '',
             initWeight,
             initHeight,
           ]);
@@ -1622,7 +1695,7 @@ exports.handler = async (event) => {
                 INSERT INTO bracelets (device_id, patient_id, status, assigned_at)
                 VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP)
                 ON CONFLICT (device_id) DO UPDATE SET patient_id = EXCLUDED.patient_id, status = 'ASIGNADO';
-              `, [cleanDev, resolvedPatientId]).catch(() => {});
+              `, [cleanDev, resolvedPatientId]).catch(() => { });
             }
           }
         }
@@ -1713,7 +1786,7 @@ exports.handler = async (event) => {
             tckNurseId,
             tckNurseName,
             tckUnassigned,
-          ]).catch(() => {});
+          ]).catch(() => { });
         } catch (tckErr) {
           console.warn('[POST /alerts] Warning sincronizando ticket:', tckErr.message);
         }
@@ -1779,7 +1852,7 @@ exports.handler = async (event) => {
         await db.query(`
           INSERT INTO ticket_activity (ticket_id, action, description, user_id, user_name, user_role)
           VALUES ($1, 'NOTA_AGREGADA', $2, $3, $4, $5);
-        `, [ticketUuid, `Nota asistencial registrada: "${noteText.slice(0, 80)}"`, resolvedAuthorId, authorName, authorRole]).catch(() => {});
+        `, [ticketUuid, `Nota asistencial registrada: "${noteText.slice(0, 80)}"`, resolvedAuthorId, authorName, authorRole]).catch(() => { });
 
         return response(201, insNote.rows[0]);
       }
@@ -1844,12 +1917,12 @@ exports.handler = async (event) => {
           resolvedAuthorId,
           authorName,
           authorRole,
-        ]).catch(() => {});
+        ]).catch(() => { });
 
         const alertStatus = newStatus === 'completado' ? 'ATENDIDA' : (newStatus === 'en_progreso' ? 'EN_ATENCION' : 'PENDIENTE');
         const alertTarget = ticketFolio || tRes.rows[0].alert_id;
         if (alertTarget) {
-          await updateAlertSafe(db, alertTarget, alertStatus, ['EN_ATENCION', 'ATENDIDA'].includes(alertStatus), resNotes, resolvedAuthorId).catch(() => {});
+          await updateAlertSafe(db, alertTarget, alertStatus, ['EN_ATENCION', 'ATENDIDA'].includes(alertStatus), resNotes, resolvedAuthorId).catch(() => { });
         }
 
         return response(200, upd.rows[0]);
@@ -1948,7 +2021,7 @@ exports.handler = async (event) => {
           resolvedFromNurseId || resolvedToNurseId,
           fromNurseName,
           callerRole || 'nurse',
-        ]).catch(() => {});
+        ]).catch(() => { });
 
         return response(200, {
           ...updTck.rows[0],
@@ -2027,9 +2100,9 @@ exports.handler = async (event) => {
           const userEmail = updUser.rows[0].email;
           try {
             if (!isActive && AdminDisableUserCommand) {
-              await withTimeout(cognitoClient.send(new AdminDisableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito disable timeout').catch(() => {});
+              await withTimeout(cognitoClient.send(new AdminDisableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito disable timeout').catch(() => { });
             } else if (isActive && AdminEnableUserCommand) {
-              await withTimeout(cognitoClient.send(new AdminEnableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito enable timeout').catch(() => {});
+              await withTimeout(cognitoClient.send(new AdminEnableUserCommand({ UserPoolId: USER_POOL_ID, Username: userEmail })), 3500, 'Cognito enable timeout').catch(() => { });
             }
           } catch (cogErr) {
             console.warn('[Cognito status sync]:', cogErr.message);
@@ -2052,7 +2125,7 @@ exports.handler = async (event) => {
             await withTimeout(cognitoClient.send(new AdminResetUserPasswordCommand({
               UserPoolId: USER_POOL_ID,
               Username: userRec.email,
-            })), 3500, 'Cognito reset pw timeout').catch(() => {});
+            })), 3500, 'Cognito reset pw timeout').catch(() => { });
           } catch (cogErr) {
             console.warn('[Cognito reset password error]:', cogErr.message);
           }
@@ -2087,6 +2160,8 @@ exports.handler = async (event) => {
         }
 
         let cognitoSub = null;
+        let cognitoCreated = false;
+        let cognitoError = null;
         if (cognitoClient && AdminCreateUserCommand) {
           try {
             const createCmd = new AdminCreateUserCommand({
@@ -2100,28 +2175,40 @@ exports.handler = async (event) => {
               ],
               MessageAction: 'SUPPRESS',
             });
-            const cRes = await withTimeout(cognitoClient.send(createCmd), 3500, 'Cognito create timeout').catch(() => null);
-            cognitoSub = cRes?.User?.Attributes?.find((a) => a.Name === 'sub')?.Value;
+            const cRes = await withTimeout(cognitoClient.send(createCmd), 5000, 'Cognito AdminCreateUser timeout');
+            cognitoSub = cRes?.User?.Attributes?.find((a) => a.Name === 'sub')?.Value || null;
+            cognitoCreated = true;
 
             if (AdminSetUserPasswordCommand) {
-              await withTimeout(cognitoClient.send(new AdminSetUserPasswordCommand({
-                UserPoolId: USER_POOL_ID,
-                Username: email,
-                Password: password,
-                Permanent: true,
-              })), 3500, 'Cognito pw timeout').catch(() => {});
+              try {
+                await withTimeout(cognitoClient.send(new AdminSetUserPasswordCommand({
+                  UserPoolId: USER_POOL_ID,
+                  Username: email,
+                  Password: password,
+                  Permanent: true,
+                })), 4000, 'Cognito pw timeout');
+              } catch (pwErr) {
+                console.warn('[Cognito setUserPassword warning]:', pwErr.message);
+              }
             }
 
             if (AdminAddUserToGroupCommand) {
-              await withTimeout(cognitoClient.send(new AdminAddUserToGroupCommand({
-                UserPoolId: USER_POOL_ID,
-                Username: email,
-                GroupName: role,
-              })), 3500, 'Cognito group timeout').catch(() => {});
+              try {
+                await withTimeout(cognitoClient.send(new AdminAddUserToGroupCommand({
+                  UserPoolId: USER_POOL_ID,
+                  Username: email,
+                  GroupName: role,
+                })), 4000, 'Cognito group timeout');
+              } catch (grpErr) {
+                console.warn('[Cognito addUserToGroup warning]:', grpErr.message);
+              }
             }
           } catch (cErr) {
-            console.warn('[Cognito createUser error / timeout]:', cErr.message);
+            cognitoError = cErr.message || String(cErr);
+            console.warn('[Cognito createUser error / timeout]:', cognitoError);
           }
+        } else {
+          cognitoError = 'Cliente Cognito SDK no disponible en Lambda';
         }
 
         const userId = isUuid(cognitoSub) ? cognitoSub : crypto.randomUUID();
@@ -2139,9 +2226,70 @@ exports.handler = async (event) => {
           RETURNING id, role_id, email, full_name, phone_number, is_active, default_shift, created_at;
         `, [userId, role, email, fullName, phone, defaultShift]);
 
+        // Enviar correo de bienvenida con credenciales vía Amazon SES
+        let emailSent = false;
+        let emailError = null;
+        let emailMessageId = null;
+        const roleLabels = { admin: 'Administrador', doctor: 'Médico', nurse: 'Enfermero(a)' };
+        const roleLabel = roleLabels[role] || role;
+        const appUrl = process.env.APP_URL || 'https://app.healthnet.click';
+
+        if (sesClient && SendEmailCommand) {
+          try {
+            const sesRes = await withTimeout(sesClient.send(new SendEmailCommand({
+              Source: SES_SOURCE_EMAIL,
+              Destination: { ToAddresses: [email] },
+              Message: {
+                Subject: {
+                  Charset: 'UTF-8',
+                  Data: 'Bienvenido a HealthNet — Tus Credenciales de Acceso',
+                },
+                Body: {
+                  Html: {
+                    Charset: 'UTF-8',
+                    Data: `
+                      <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+                        <h2 style="color: #0f766e; margin-top: 0;">Bienvenido a HealthNet</h2>
+                        <p>Hola <strong>${fullName}</strong>,</p>
+                        <p>Se ha creado tu cuenta institucional en la plataforma de monitoreo clínico <strong>HealthNet</strong> con el rol de <strong>${roleLabel}</strong>.</p>
+                        <div style="background: #f8fafc; padding: 16px; border-radius: 8px; margin: 16px 0; border-left: 4px solid #0f766e;">
+                          <p style="margin: 4px 0;"><strong>Usuario / Correo:</strong> ${email}</p>
+                          <p style="margin: 4px 0;"><strong>Contraseña de acceso:</strong> <code>${password}</code></p>
+                        </div>
+                        <p>Puedes ingresar directamente en:</p>
+                        <p><a href="${appUrl}" style="display: inline-block; background: #0f766e; color: #ffffff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: bold;">Ir a HealthNet</a></p>
+                        <p style="font-size: 12px; color: #64748b; margin-top: 24px;">Si no esperabas este correo, contacta al administrador de tu clínica.</p>
+                      </div>
+                    `,
+                  },
+                  Text: {
+                    Charset: 'UTF-8',
+                    Data: `Bienvenido a HealthNet\n\nHola ${fullName},\nSe ha creado tu cuenta institucional con rol: ${roleLabel}.\n\nUsuario / Correo: ${email}\nContraseña de acceso: ${password}\n\nIngresa en: ${appUrl}`,
+                  },
+                },
+              },
+            })), 5000, 'SES sendEmail timeout');
+            emailSent = true;
+            emailMessageId = sesRes?.MessageId || null;
+            console.log(`[SES] Correo enviado a ${email} (MessageId: ${emailMessageId})`);
+          } catch (sesErr) {
+            emailError = sesErr.message || String(sesErr);
+            console.warn('[SES SendEmail error]:', emailError);
+          }
+        } else {
+          emailError = 'Cliente SES SDK no disponible en Lambda';
+        }
+
         return response(201, {
           success: true,
-          message: 'Usuario registrado exitosamente.',
+          cognitoCreated,
+          cognitoError,
+          emailSent,
+          emailMessageId,
+          emailError,
+          message: emailSent
+            ? `Usuario registrado exitosamente. Credenciales enviadas por correo a ${email}.`
+            : `Usuario registrado en el sistema, pero no se pudo enviar el correo vía SES: ${emailError}`,
           user: insUser.rows[0],
         });
       }
@@ -2290,13 +2438,13 @@ exports.handler = async (event) => {
               INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
               VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
               ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
-            `, [cleanDevId, resolvedPatientId]).catch(() => {});
+            `, [cleanDevId, resolvedPatientId]).catch(() => { });
           } else {
             await db.query(`
               INSERT INTO bracelets (device_id, patient_id, status, last_sync_at)
               VALUES ($1, NULL, 'DISPONIBLE', CURRENT_TIMESTAMP)
               ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
-            `, [cleanDevId]).catch(() => {});
+            `, [cleanDevId]).catch(() => { });
           }
         }
 
@@ -2348,7 +2496,7 @@ exports.handler = async (event) => {
           await db.query(
             'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP WHERE LOWER(device_id) = LOWER($1);',
             [cleanDevId]
-          ).catch(() => {});
+          ).catch(() => { });
         }
 
         return response(201, insRes.rows[0]);
@@ -2572,7 +2720,7 @@ exports.handler = async (event) => {
             AND shift_type = $3
             AND week_start_date = $4
             AND active = TRUE;
-        `, [patientDeviceId, resolvedPatientUuid, (shiftType || 'matutino').toLowerCase(), weekStartDate || new Date().toISOString().slice(0, 10)]).catch(() => {});
+        `, [patientDeviceId, resolvedPatientUuid, (shiftType || 'matutino').toLowerCase(), weekStartDate || new Date().toISOString().slice(0, 10)]).catch(() => { });
 
         const insertResult = await db.query(`
           INSERT INTO patient_shift_assignments (

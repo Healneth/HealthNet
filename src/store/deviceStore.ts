@@ -1000,6 +1000,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
             updatedDevices[p.deviceId] = {
               deviceId: p.deviceId,
+              patientId: p.patientId,
               patientName: p.patientName,
               connected: prev?.connected ?? false,
               lastSeen: prev?.lastSeen ?? 0,
@@ -1838,10 +1839,16 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
     if (authUser?.role === 'nurse') {
       // RBAC: El enfermero únicamente puede actualizar peso y estatura autorizados (somatometría)
+      const nextWeightStr = prof.weight !== undefined ? prof.weight : oldProf.weight
+      const nextHeightStr = prof.height !== undefined ? prof.height : oldProf.height
+      const parsedW = nextWeightStr ? parseFloat(String(nextWeightStr).replace(/[^0-9.]/g, '')) : NaN
+      const parsedH = nextHeightStr ? parseFloat(String(nextHeightStr).replace(/[^0-9.]/g, '')) : NaN
       safeProf = {
         ...oldProf,
-        weight: prof.weight !== undefined ? prof.weight : oldProf.weight,
-        height: prof.height !== undefined ? prof.height : oldProf.height,
+        weight: nextWeightStr,
+        height: nextHeightStr,
+        weight_kg: !isNaN(parsedW) ? parsedW : oldProf.weight_kg,
+        height_cm: !isNaN(parsedH) ? parsedH : oldProf.height_cm,
       }
 
       logAuditEvent({
@@ -2120,6 +2127,20 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       ...config,
     }
 
+    // Registrar primero el paciente y brazalete en RDS antes de emitir alertas,
+    // para evitar que POST /alerts auto-vincule el brazalete nuevo a otro paciente existente.
+    let registeredPatientId: string | undefined = undefined
+    try {
+      const saved = await patientsService.savePatient(deviceId, fullProfile, fullConfig)
+      if (saved?.patientId) {
+        registeredPatientId = saved.patientId
+        fullProfile.id = saved.patientId
+        fullProfile.patientId = saved.patientId
+      }
+    } catch (err) {
+      console.error('[Store] Error registrando paciente en la BD:', err)
+    }
+
     // Alerta clínica si lo creó el admin: notificar al enfermero asignado o a Enfermería General
     const newAlerts: Alert[] = []
     if (isAdmin) {
@@ -2130,7 +2151,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       const pendingThresholdAlert: Alert = {
         id: `alert-thresh-${Date.now()}`,
         deviceId,
-        patientId: fullProfile.id,
+        patientId: registeredPatientId || fullProfile.id,
         type: 'threshold_pending',
         criticality: 'MEDIA',
         message: alertMsg,
@@ -2142,18 +2163,6 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       }
       newAlerts.push(pendingThresholdAlert)
       patientsService.saveAlert(pendingThresholdAlert).catch(() => {})
-    }
-
-    let registeredPatientId: string | undefined = undefined
-    try {
-      const saved = await patientsService.savePatient(deviceId, fullProfile, fullConfig)
-      if (saved?.patientId) {
-        registeredPatientId = saved.patientId
-        fullProfile.id = saved.patientId
-        fullProfile.patientId = saved.patientId
-      }
-    } catch (err) {
-      console.error('[Store] Error registrando paciente en la BD:', err)
     }
 
     if (authUser) {
@@ -2218,9 +2227,9 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       archivedReason: reason || 'Baja asistencial / Archivo por administración',
     }
 
+    const resolvedPatientId = device.patientId || device.profile?.patientId || device.profile?.id
     try {
-      await patientsService.archivePatient(deviceId, reason, authUser?.fullName || 'Administrador')
-      await patientsService.savePatient(deviceId, updatedProfile, device.config || DEFAULT_CONFIG)
+      await patientsService.archivePatient(deviceId, reason, authUser?.fullName || 'Administrador', resolvedPatientId)
     } catch (err) {
       console.error('[Store] Error archivando paciente en la BD:', err)
     }
@@ -2283,8 +2292,9 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       isActive: true,
     }
 
+    const resolvedPatientId = device.patientId || device.profile?.patientId || device.profile?.id
     try {
-      await patientsService.unarchivePatient(deviceId)
+      await patientsService.unarchivePatient(deviceId, resolvedPatientId)
       await patientsService.savePatient(deviceId, updatedProfile, device.config || DEFAULT_CONFIG)
     } catch (err) {
       console.error('[Store] Error reactivando paciente en la BD:', err)

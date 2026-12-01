@@ -156,7 +156,7 @@ class PatientsService {
     }
 
     try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients`, {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients?includeArchived=true`, {
         method: 'GET',
         headers: getAuthHeaders(),
         cache: 'no-store',
@@ -211,8 +211,8 @@ class PatientsService {
         gender: profile.gender === 'Mujer' ? 'Mujer' : 'Hombre',
         weight: profile.weight,
         height: profile.height,
-        weight_kg: parseNum(profile.weight_kg !== undefined ? profile.weight_kg : profile.weight),
-        height_cm: parseNum(profile.height_cm !== undefined ? profile.height_cm : profile.height),
+        weight_kg: parseNum(profile.weight && profile.weight !== '—' ? profile.weight : profile.weight_kg),
+        height_cm: parseNum(profile.height && profile.height !== '—' ? profile.height : profile.height_cm),
         phone: profile.phone,
         contact_name: profile.emergencyContactName || profile.emergencyContact,
         contact_phone: profile.emergencyContactPhone,
@@ -662,23 +662,24 @@ class PatientsService {
   /**
    * Archiva un paciente en el backend cloud preservando su expediente
    */
-  async archivePatient(deviceId: string, reason?: string, archivedBy?: string): Promise<void> {
+  async archivePatient(deviceId: string, reason?: string, archivedBy?: string, patientId?: string): Promise<void> {
     if (!isApiConfigured()) return
+    const targetId = patientId || deviceId
     try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${deviceId}/archive`, {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${encodeURIComponent(targetId)}/archive`, {
         method: 'PUT',
         headers: {
           ...getAuthHeaders(),
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ reason, archivedBy })
+        body: JSON.stringify({ reason, archivedBy, patientId: patientId || undefined, deviceId })
       })
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))
         throw new Error(errorData.message || `HTTP error! status: ${response.status}`)
       }
     } catch (err) {
-      console.error(`[PatientsService] Error archivando paciente ${deviceId}:`, err)
+      console.error(`[PatientsService] Error archivando paciente ${targetId}:`, err)
       throw err
     }
   }
@@ -686,19 +687,24 @@ class PatientsService {
   /**
    * Reactiva un paciente archivado en el backend cloud
    */
-  async unarchivePatient(deviceId: string): Promise<void> {
+  async unarchivePatient(deviceId: string, patientId?: string): Promise<void> {
     if (!isApiConfigured()) return
+    const targetId = patientId || deviceId
     try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${deviceId}/unarchive`, {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${encodeURIComponent(targetId)}/unarchive`, {
         method: 'PUT',
-        headers: getAuthHeaders()
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ patientId: patientId || undefined, deviceId })
       })
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))
         throw new Error(errorData.message || `HTTP error! status: ${response.status}`)
       }
     } catch (err) {
-      console.error(`[PatientsService] Error reactivando paciente ${deviceId}:`, err)
+      console.error(`[PatientsService] Error reactivando paciente ${targetId}:`, err)
       throw err
     }
   }
