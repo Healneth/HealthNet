@@ -1271,14 +1271,13 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
           .catch(err => console.error('[Store] Error guardando nueva alerta:', err))
       })
 
-      // Si es un dispositivo físico real (no simulado), persistir la medición en AWS RDS (clinical_measurements)
-      if (!normalizedData.isSimulated) {
-        patientsService.saveMeasurement(canonicalDeviceId, {
-          heartRate: normalizedData.heartRate,
-          temperature: normalizedData.temperature,
-          timestamp: normalizedData.timestamp,
-        }).catch(err => console.warn('[Store] Medición clínica guardada localmente (esperando reconexión RDS):', err))
-      }
+      // Persistir la medición en AWS RDS (clinical_measurements), etiquetando si es simulada o física
+      patientsService.saveMeasurement(canonicalDeviceId, {
+        heartRate: normalizedData.heartRate,
+        temperature: normalizedData.temperature,
+        timestamp: normalizedData.timestamp,
+        isSimulated: Boolean(normalizedData.isSimulated),
+      }).catch(err => console.warn('[Store] Medición clínica guardada localmente (esperando reconexión RDS):', err))
 
       const history = [
         ...(prev?.history ?? []),
@@ -1517,6 +1516,16 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       return { alerts: updatedAlerts, devices: updatedDevices }
     })
 
+    // Persistir nota clínica en PostgreSQL (public.ticket_notes + public.ticket_activity)
+    patientsService.addTicketNote(targetTicket.folio || targetTicket.id, {
+      text: text.trim(),
+      type: 'general',
+      userId: authUser.id,
+      userEmail: authUser.email,
+      userName: authorName,
+      userRole: authUser.role,
+    }).catch(() => {})
+
     logAuditEvent({
       userId: authUser.id,
       userEmail: authUser.email,
@@ -1591,6 +1600,16 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       actionNotes: resolutionNotes?.trim() || (isCompleted ? 'Atención y resolución confirmada en el turno.' : 'Atención iniciada.'),
       createdAt: now,
     }
+
+    // Persistir actualización de estado, nota de resolución y bitácora en PostgreSQL
+    patientsService.updateTicketStatus(targetTicket.folio || targetTicket.id, {
+      status: newStatus,
+      resolutionNotes: resolutionNotes?.trim(),
+      userId: authUser.id,
+      userEmail: authUser.email,
+      userName: authorName,
+      userRole: authUser.role,
+    }).catch(() => {})
 
     if (isCompleted) {
       patientsService.acknowledgeAlert(targetTicket.id).catch(() => {})
@@ -1750,6 +1769,17 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
       savePersistedAlerts(updatedAlerts)
       return { alerts: updatedAlerts, devices: updatedDevices }
     })
+
+    // Persistir transferencia de turno en PostgreSQL (public.ticket_transfers + public.ticket_notes + public.ticket_activity)
+    patientsService.transferTicket(targetTicket.folio || targetTicket.id, {
+      fromNurseId: authUser.id,
+      fromNurseName: authorName,
+      fromNurseEmail: authUser.email,
+      toNurseId,
+      toNurseName,
+      toShiftType,
+      reason: reason.trim(),
+    }).catch(() => {})
 
     logAuditEvent({
       userId: authUser.id,

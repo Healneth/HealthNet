@@ -648,48 +648,6 @@ class PatientsService {
     }
   }
 
-  async addTicketNote(ticketId: string, noteText: string, noteType: string = 'general'): Promise<void> {
-    if (!isApiConfigured()) return
-    try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${ticketId}/notes`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ text: noteText, type: noteType })
-      })
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
-    } catch (err) {
-      console.error('[PatientsService] Error agregando nota al ticket:', err)
-    }
-  }
-
-  async updateTicketStatus(ticketId: string, status: string, resolutionNotes?: string): Promise<void> {
-    if (!isApiConfigured()) return
-    try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${ticketId}/status`, {
-        method: 'PUT',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ status, resolutionNotes })
-      })
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
-    } catch (err) {
-      console.error('[PatientsService] Error actualizando estado de ticket:', err)
-    }
-  }
-
-  async transferTicket(ticketId: string, payload: { toNurseId: string; toNurseName: string; toShiftType: string; reason: string }): Promise<void> {
-    if (!isApiConfigured()) return
-    try {
-      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${ticketId}/transfer`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(payload)
-      })
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
-    } catch (err) {
-      console.error('[PatientsService] Error transfiriendo ticket:', err)
-    }
-  }
-
   async clearAlerts(_deviceId?: string): Promise<void> {
     // Inmutabilidad clínica: Las alertas son registros médicos auditables y no pueden eliminarse físicamente.
     console.warn('[PatientsService] Inmutabilidad clínica: Las alertas médicas son permanentes y no se eliminan físicamente.')
@@ -936,9 +894,12 @@ class PatientsService {
   }
 
   /**
-   * Guarda una medición clínica real en la base de datos AWS RDS
+   * Guarda una medición clínica (física o simulada) en la base de datos AWS RDS
    */
-  async saveMeasurement(deviceId: string, telemetry: { heartRate: number; temperature: number; timestamp?: number }): Promise<void> {
+  async saveMeasurement(
+    deviceId: string,
+    telemetry: { heartRate: number; temperature: number; timestamp?: number; isSimulated?: boolean }
+  ): Promise<void> {
     if (!isApiConfigured()) return
     try {
       await fetch(`${AWS_CONFIG.apiEndpoint}/measurements`, {
@@ -952,10 +913,111 @@ class PatientsService {
           heartRate: telemetry.heartRate,
           temperature: telemetry.temperature,
           timestamp: telemetry.timestamp || Date.now(),
+          isSimulated: Boolean(telemetry.isSimulated),
         }),
       })
     } catch (err) {
       console.warn(`[PatientsService] Error guardando medición para ${deviceId}:`, err)
+    }
+  }
+
+  /**
+   * Persiste una nota clínica inmutable en public.ticket_notes y public.ticket_activity (RDS)
+   */
+  async addTicketNote(
+    ticketIdentifier: string,
+    payload: {
+      text: string
+      type?: 'general' | 'resolucion' | 'transferencia'
+      userId?: string
+      userEmail?: string
+      userName?: string
+      userRole?: string
+    }
+  ): Promise<void> {
+    if (!isApiConfigured()) return
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${encodeURIComponent(ticketIdentifier)}/notes`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '')
+        console.warn(`[PatientsService] POST /tickets/${ticketIdentifier}/notes HTTP ${response.status}:`, errText)
+      }
+    } catch (err) {
+      console.warn(`[PatientsService] Error guardando nota en ticket ${ticketIdentifier}:`, err)
+    }
+  }
+
+  /**
+   * Persiste cambio de estado y nota de resolución del ticket en public.tickets, public.ticket_notes y public.ticket_activity (RDS)
+   */
+  async updateTicketStatus(
+    ticketIdentifier: string,
+    payload: {
+      status: string
+      resolutionNotes?: string
+      userId?: string
+      userEmail?: string
+      userName?: string
+      userRole?: string
+    }
+  ): Promise<void> {
+    if (!isApiConfigured()) return
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${encodeURIComponent(ticketIdentifier)}/status`, {
+        method: 'PUT',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '')
+        console.warn(`[PatientsService] PUT /tickets/${ticketIdentifier}/status HTTP ${response.status}:`, errText)
+      }
+    } catch (err) {
+      console.warn(`[PatientsService] Error actualizando estado del ticket ${ticketIdentifier}:`, err)
+    }
+  }
+
+  /**
+   * Persiste transferencia de turno del ticket en public.ticket_transfers, public.ticket_notes y public.ticket_activity (RDS)
+   */
+  async transferTicket(
+    ticketIdentifier: string,
+    payload: {
+      fromNurseId?: string
+      fromNurseName?: string
+      fromNurseEmail?: string
+      toNurseId: string
+      toNurseName: string
+      toShiftType: string
+      reason: string
+    }
+  ): Promise<void> {
+    if (!isApiConfigured()) return
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/tickets/${encodeURIComponent(ticketIdentifier)}/transfer`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '')
+        console.warn(`[PatientsService] POST /tickets/${ticketIdentifier}/transfer HTTP ${response.status}:`, errText)
+      }
+    } catch (err) {
+      console.warn(`[PatientsService] Error transfiriendo ticket ${ticketIdentifier}:`, err)
     }
   }
 }

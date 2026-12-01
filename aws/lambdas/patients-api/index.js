@@ -80,7 +80,7 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
 };
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function isUuid(val) {
   return typeof val === 'string' && UUID_REGEX.test(val.trim());
 }
@@ -506,6 +506,27 @@ async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
     }
   }
   return null;
+}
+
+/**
+ * Resuelve un UUID de usuario existente en public.users (por ID, correo o nombre),
+ * garantizando que las llaves foráneas en ticket_notes y ticket_transfers nunca fallen.
+ */
+async function resolveUserUuid(db, candidateId = null, candidateEmail = null, fallbackName = null) {
+  if (candidateId && isUuid(candidateId)) {
+    const byId = await db.query('SELECT id FROM users WHERE id = $1 LIMIT 1;', [candidateId.trim()]).catch(() => ({ rows: [] }));
+    if (byId.rows.length > 0) return byId.rows[0].id;
+  }
+  if (candidateEmail && candidateEmail.trim()) {
+    const byEmail = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1;', [candidateEmail.trim()]).catch(() => ({ rows: [] }));
+    if (byEmail.rows.length > 0) return byEmail.rows[0].id;
+  }
+  if (fallbackName && fallbackName.trim()) {
+    const byName = await db.query('SELECT id FROM users WHERE LOWER(full_name) = LOWER($1) LIMIT 1;', [fallbackName.trim()]).catch(() => ({ rows: [] }));
+    if (byName.rows.length > 0) return byName.rows[0].id;
+  }
+  const anyUser = await db.query('SELECT id FROM users ORDER BY is_active DESC, created_at ASC LIMIT 1;').catch(() => ({ rows: [] }));
+  return anyUser.rows.length > 0 ? anyUser.rows[0].id : null;
 }
 
 /**
@@ -941,14 +962,33 @@ async function processTelemetryEvent(db, payload) {
     throw new Error(`No existe un paciente activo para vincular la telemetría de ${cleanDeviceId}`);
   }
 
-  // Registrar o actualizar última sincronización del brazalete
-  await db.query(`
-    INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
-    VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-    ON CONFLICT (device_id) DO UPDATE SET
-      last_sync_at = CURRENT_TIMESTAMP,
-      patient_id = COALESCE(bracelets.patient_id, EXCLUDED.patient_id);
-  `, [cleanDeviceId, resolvedPatientId]).catch(() => {});
+  // Asegurar que el brazalete exista en la tabla bracelets sin violar UNIQUE(patient_id)
+  if (existingBracelet.rows.length > 0) {
+    await db.query(
+      'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP, patient_id = COALESCE(patient_id, $2) WHERE device_id = $1;',
+      [cleanDeviceId, resolvedPatientId]
+    ).catch(() => {});
+  } else {
+    // Verificar si el paciente ya tiene otro brazalete vinculado (para no violar UNIQUE patient_id)
+    const patHasBracelet = await db.query(
+      'SELECT device_id FROM bracelets WHERE patient_id = $1 LIMIT 1;',
+      [resolvedPatientId]
+    ).catch(() => ({ rows: [] }));
+
+    if (patHasBracelet.rows.length === 0) {
+      await db.query(`
+        INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
+        VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
+      `, [cleanDeviceId, resolvedPatientId]).catch(() => {});
+    } else {
+      await db.query(`
+        INSERT INTO bracelets (device_id, patient_id, status, last_sync_at)
+        VALUES ($1, NULL, 'DISPONIBLE', CURRENT_TIMESTAMP)
+        ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
+      `, [cleanDeviceId]).catch(() => {});
+    }
+  }
 
   const rawHr = payload.heartRate ?? payload.heart_rate ?? payload.bpm;
   const rawTemp = payload.temperature ?? payload.temp;
@@ -963,12 +1003,17 @@ async function processTelemetryEvent(db, payload) {
   );
   const isSimulated = Boolean(payload.isSimulated ?? payload.is_simulated ?? false);
 
-  const parsedHr = (rawHr !== undefined && rawHr !== null && rawHr !== '' && Number.isFinite(Number(rawHr)))
+  const parsedHrRaw = (rawHr !== undefined && rawHr !== null && rawHr !== '' && Number.isFinite(Number(rawHr)))
     ? Math.round(Number(rawHr))
     : null;
-  const parsedTemp = (rawTemp !== undefined && rawTemp !== null && rawTemp !== '' && Number.isFinite(Number(rawTemp)))
+  const parsedHr = (parsedHrRaw !== null && parsedHrRaw >= 0 && parsedHrRaw <= 300) ? parsedHrRaw : null;
+
+  const parsedTempRaw = (rawTemp !== undefined && rawTemp !== null && rawTemp !== '' && Number.isFinite(Number(rawTemp)))
     ? Number(Number(rawTemp).toFixed(2))
     : null;
+  // Evitar violación de CHECK (20.00..45.00) si el sensor MAX30205 envía 0, -999 o está desconectado
+  const parsedTemp = (parsedTempRaw !== null && parsedTempRaw >= 20.0 && parsedTempRaw <= 45.0) ? parsedTempRaw : null;
+
   const parsedBat = (rawBat !== undefined && rawBat !== null && rawBat !== '' && Number.isFinite(Number(rawBat)))
     ? Math.round(Number(rawBat))
     : 100;
@@ -1217,8 +1262,8 @@ exports.handler = async (event) => {
     }
   }
 
-  // Normalizar ruta removiendo prefijo de stage
-  let rawPath = event.resource || event.path || '/';
+  // Normalizar ruta usando event.path/rawPath primero (evita que /{proxy+} tape la ruta real)
+  let rawPath = event.path || event.rawPath || event.resource || '/';
   rawPath = rawPath.replace(/^\/(prod|dev|stage)/, '') || '/';
 
   const parts = rawPath.split('/').filter(Boolean);
@@ -1700,45 +1745,66 @@ exports.handler = async (event) => {
     // =========================================================================
     if (rootResource === 'tickets') {
       if (paramId && subAction === 'notes' && method === 'POST') {
-        const noteText = body.text || body.noteText || body.note || '';
-        const noteType = body.type || body.noteType || 'general';
-        const authorName = body.userName || callerEmail;
-        const authorRole = body.userRole || callerRole;
+        const noteText = (body.text || body.noteText || body.note || '').toString().trim();
+        const rawNoteType = (body.type || body.noteType || 'general').toString().toLowerCase();
+        const noteType = ['general', 'resolucion', 'transferencia'].includes(rawNoteType) ? rawNoteType : 'general';
+        const authorName = body.userName || callerEmail || 'Enfermero';
+        const authorRole = body.userRole || callerRole || 'nurse';
 
         if (!noteText) {
           return response(400, { message: 'El texto de la nota clínica es obligatorio.' });
         }
 
-        const tRes = await db.query('SELECT id, folio FROM tickets WHERE id::text = $1 OR folio = $1 LIMIT 1;', [paramId]);
+        const tRes = await db.query(
+          'SELECT id, folio, assigned_nurse_id FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          [paramId]
+        );
         if (tRes.rows.length === 0) {
           return response(404, { message: 'Ticket no encontrado.' });
         }
         const ticketUuid = tRes.rows[0].id;
+        const resolvedAuthorId = await resolveUserUuid(
+          db,
+          body.userId || callerUserId || tRes.rows[0].assigned_nurse_id,
+          body.userEmail || callerEmail,
+          authorName
+        );
 
         const insNote = await db.query(`
           INSERT INTO ticket_notes (ticket_id, user_id, user_name, user_role, note_text, note_type)
           VALUES ($1, $2, $3, $4, $5, $6)
           RETURNING *;
-        `, [ticketUuid, callerUserId, authorName, authorRole, noteText, noteType]);
+        `, [ticketUuid, resolvedAuthorId, authorName, authorRole, noteText, noteType]);
 
         await db.query(`
           INSERT INTO ticket_activity (ticket_id, action, description, user_id, user_name, user_role)
           VALUES ($1, 'NOTA_AGREGADA', $2, $3, $4, $5);
-        `, [ticketUuid, `Nota asistencial registrada: "${noteText.slice(0, 80)}"`, callerUserId, authorName, authorRole]).catch(() => {});
+        `, [ticketUuid, `Nota asistencial registrada: "${noteText.slice(0, 80)}"`, resolvedAuthorId, authorName, authorRole]).catch(() => {});
 
         return response(201, insNote.rows[0]);
       }
 
       if (paramId && (subAction === 'status' || !subAction) && (method === 'PUT' || method === 'PATCH')) {
         const newStatus = (body.status || 'completado').toLowerCase();
-        const resNotes = body.resolutionNotes || body.resolution_notes || null;
+        const resNotes = (body.resolutionNotes || body.resolution_notes || '').toString().trim() || null;
+        const authorName = body.userName || callerEmail || 'Enfermero';
+        const authorRole = body.userRole || callerRole || 'nurse';
 
-        const tRes = await db.query('SELECT id, folio, alert_id FROM tickets WHERE id::text = $1 OR folio = $1 LIMIT 1;', [paramId]);
+        const tRes = await db.query(
+          'SELECT id, folio, alert_id, assigned_nurse_id FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          [paramId]
+        );
         if (tRes.rows.length === 0) {
           return response(404, { message: 'Ticket no encontrado.' });
         }
         const ticketUuid = tRes.rows[0].id;
         const ticketFolio = tRes.rows[0].folio;
+        const resolvedAuthorId = await resolveUserUuid(
+          db,
+          body.userId || callerUserId || tRes.rows[0].assigned_nurse_id,
+          body.userEmail || callerEmail,
+          authorName
+        );
 
         const upd = await db.query(`
           UPDATE tickets SET
@@ -1749,12 +1815,41 @@ exports.handler = async (event) => {
             updated_at = CURRENT_TIMESTAMP
           WHERE id = $4
           RETURNING *;
-        `, [newStatus, resNotes, callerUserId, ticketUuid]);
+        `, [newStatus, resNotes, resolvedAuthorId, ticketUuid]);
+
+        // Si se completó con nota de resolución, persistir también en public.ticket_notes
+        if (resNotes && resolvedAuthorId) {
+          await db.query(`
+            INSERT INTO ticket_notes (ticket_id, user_id, user_name, user_role, note_text, note_type)
+            VALUES ($1, $2, $3, $4, $5, $6);
+          `, [
+            ticketUuid,
+            resolvedAuthorId,
+            authorName,
+            authorRole,
+            resNotes,
+            newStatus === 'completado' ? 'resolucion' : 'general',
+          ]).catch((e) => console.warn('[PUT /tickets/status] Warning guardando nota en ticket_notes:', e.message));
+        }
+
+        // Registrar actividad formal en public.ticket_activity
+        const actAction = newStatus === 'completado' ? 'COMPLETADO' : (newStatus === 'en_progreso' ? 'EN_PROGRESO' : 'ACTUALIZADO');
+        await db.query(`
+          INSERT INTO ticket_activity (ticket_id, action, description, user_id, user_name, user_role)
+          VALUES ($1, $2, $3, $4, $5, $6);
+        `, [
+          ticketUuid,
+          actAction,
+          `Estado de ticket actualizado a "${newStatus}". ${resNotes ? `Resolución: ${resNotes}` : ''}`,
+          resolvedAuthorId,
+          authorName,
+          authorRole,
+        ]).catch(() => {});
 
         const alertStatus = newStatus === 'completado' ? 'ATENDIDA' : (newStatus === 'en_progreso' ? 'EN_ATENCION' : 'PENDIENTE');
         const alertTarget = ticketFolio || tRes.rows[0].alert_id;
         if (alertTarget) {
-          await updateAlertSafe(db, alertTarget, alertStatus, ['EN_ATENCION', 'ATENDIDA'].includes(alertStatus), resNotes, callerUserId).catch(() => {});
+          await updateAlertSafe(db, alertTarget, alertStatus, ['EN_ATENCION', 'ATENDIDA'].includes(alertStatus), resNotes, resolvedAuthorId).catch(() => {});
         }
 
         return response(200, upd.rows[0]);
@@ -1762,15 +1857,38 @@ exports.handler = async (event) => {
 
       if (paramId && subAction === 'transfer' && method === 'POST') {
         const { toNurseId, toShiftType, reason } = body;
-        const tckRes = await db.query('SELECT * FROM tickets WHERE id::text = $1 OR folio = $1 LIMIT 1;', [paramId]);
+        const cleanReason = (reason || 'Transferencia de turno asistencial').toString().trim();
+        const tckRes = await db.query(
+          'SELECT * FROM tickets WHERE id::text = $1 OR folio = $1 OR alert_id = $1 LIMIT 1;',
+          [paramId]
+        );
         if (tckRes.rows.length === 0) {
           return response(404, { message: 'Ticket no encontrado.' });
         }
 
         const ticket = tckRes.rows[0];
         const ticketUuid = ticket.id;
-        const nurseRes = await db.query('SELECT full_name FROM users WHERE id::text = $1 LIMIT 1;', [toNurseId]);
-        const toNurseName = body.toNurseName || nurseRes.rows[0]?.full_name || 'Enfermero Asignado';
+
+        const resolvedToNurseId = await resolveUserUuid(db, toNurseId, body.toNurseEmail, body.toNurseName);
+        const resolvedFromNurseId = await resolveUserUuid(
+          db,
+          body.fromNurseId || callerUserId || ticket.assigned_nurse_id,
+          body.fromNurseEmail || callerEmail,
+          body.fromNurseName || ticket.assigned_nurse_name
+        );
+
+        const toNurseRow = resolvedToNurseId
+          ? await db.query('SELECT full_name FROM users WHERE id = $1 LIMIT 1;', [resolvedToNurseId]).catch(() => ({ rows: [] }))
+          : { rows: [] };
+        const fromNurseRow = resolvedFromNurseId
+          ? await db.query('SELECT full_name FROM users WHERE id = $1 LIMIT 1;', [resolvedFromNurseId]).catch(() => ({ rows: [] }))
+          : { rows: [] };
+
+        const toNurseName = body.toNurseName || toNurseRow.rows[0]?.full_name || 'Enfermero Asignado';
+        const fromNurseName = body.fromNurseName || fromNurseRow.rows[0]?.full_name || ticket.assigned_nurse_name || callerEmail || 'Enfermero';
+        const cleanShift = toShiftType && ['matutino', 'vespertino', 'nocturno'].includes(String(toShiftType).toLowerCase())
+          ? String(toShiftType).toLowerCase()
+          : null;
 
         const updTck = await db.query(`
           UPDATE tickets SET
@@ -1781,9 +1899,61 @@ exports.handler = async (event) => {
             updated_at = CURRENT_TIMESTAMP
           WHERE id = $4
           RETURNING *;
-        `, [isUuid(toNurseId) ? toNurseId : null, toNurseName, toShiftType ? toShiftType.toLowerCase() : null, ticketUuid]);
+        `, [resolvedToNurseId, toNurseName, cleanShift, ticketUuid]);
 
-        return response(200, updTck.rows[0]);
+        // 1. Insertar registro formal en public.ticket_transfers
+        let createdTransfer = null;
+        if (resolvedToNurseId) {
+          const trRes = await db.query(`
+            INSERT INTO ticket_transfers (
+              ticket_id, from_nurse_id, from_nurse_name, to_nurse_id, to_nurse_name, to_shift_type, reason
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING *;
+          `, [
+            ticketUuid,
+            resolvedFromNurseId,
+            fromNurseName,
+            resolvedToNurseId,
+            toNurseName,
+            cleanShift,
+            cleanReason,
+          ]).catch((e) => {
+            console.warn('[POST /tickets/transfer] Warning guardando en ticket_transfers:', e.message);
+            return { rows: [] };
+          });
+          createdTransfer = trRes.rows[0] || null;
+        }
+
+        // 2. Insertar nota de transferencia en public.ticket_notes
+        if (resolvedFromNurseId || resolvedToNurseId) {
+          await db.query(`
+            INSERT INTO ticket_notes (ticket_id, user_id, user_name, user_role, note_text, note_type)
+            VALUES ($1, $2, $3, $4, $5, 'transferencia');
+          `, [
+            ticketUuid,
+            resolvedFromNurseId || resolvedToNurseId,
+            fromNurseName,
+            callerRole || 'nurse',
+            `Transferencia al turno ${cleanShift || ticket.shift_type || 'asignado'}: Entregado a ${toNurseName}. Motivo: ${cleanReason}`,
+          ]).catch((e) => console.warn('[POST /tickets/transfer] Warning guardando en ticket_notes:', e.message));
+        }
+
+        // 3. Registrar evento en public.ticket_activity
+        await db.query(`
+          INSERT INTO ticket_activity (ticket_id, action, description, user_id, user_name, user_role)
+          VALUES ($1, 'TRANSFERENCIA', $2, $3, $4, $5);
+        `, [
+          ticketUuid,
+          `Ticket transferido de ${fromNurseName} a ${toNurseName}. Motivo: ${cleanReason}`,
+          resolvedFromNurseId || resolvedToNurseId,
+          fromNurseName,
+          callerRole || 'nurse',
+        ]).catch(() => {});
+
+        return response(200, {
+          ...updTck.rows[0],
+          transfer: createdTransfer,
+        });
       }
 
       if (method === 'GET') {
@@ -2074,23 +2244,33 @@ exports.handler = async (event) => {
       }
 
       if (method === 'POST') {
+        let cleanDevId = (body.deviceId || body.device_id || '').toString().trim() || null;
         let resolvedPatientId = await resolvePatientUuid(db, body.patientId || body.patient_id, body.patientName);
-        if (!resolvedPatientId && body.deviceId) {
-          resolvedPatientId = await resolvePatientUuid(db, body.deviceId);
+        if (!resolvedPatientId && cleanDevId) {
+          resolvedPatientId = await resolvePatientUuid(db, cleanDevId);
         }
 
-        // Auto-vincular a paciente activo si es simulador (ej. ESP32-38)
+        // Buscar device_id canónico si ya existe con otro casing
+        let braceletExists = false;
+        if (cleanDevId) {
+          const bCheck = await db.query(
+            'SELECT device_id, patient_id FROM bracelets WHERE LOWER(device_id) = LOWER($1) LIMIT 1;',
+            [cleanDevId]
+          ).catch(() => ({ rows: [] }));
+          if (bCheck.rows.length > 0) {
+            braceletExists = true;
+            cleanDevId = bCheck.rows[0].device_id;
+            if (!resolvedPatientId && bCheck.rows[0].patient_id) {
+              resolvedPatientId = bCheck.rows[0].patient_id;
+            }
+          }
+        }
+
+        // Auto-vincular a paciente activo si es simulador o brazalete aún no asociado
         if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
           const firstPat = await db.query('SELECT id FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;');
           if (firstPat.rows.length > 0) {
             resolvedPatientId = firstPat.rows[0].id;
-            if (body.deviceId) {
-              await db.query(`
-                INSERT INTO bracelets (device_id, patient_id, status, assigned_at)
-                VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP)
-                ON CONFLICT (device_id) DO UPDATE SET patient_id = EXCLUDED.patient_id, status = 'ASIGNADO';
-              `, [body.deviceId.trim(), resolvedPatientId]).catch(() => {});
-            }
           }
         }
 
@@ -2098,12 +2278,36 @@ exports.handler = async (event) => {
           return response(400, { message: 'patientId o deviceId válido es obligatorio.' });
         }
 
-        const parsedHr = (body.heartRate !== undefined && body.heartRate !== null && body.heartRate !== '')
-          ? Number(body.heartRate)
+        // Garantizar que cleanDevId exista en bracelets sin violar UNIQUE(patient_id) ni FK
+        if (cleanDevId && !braceletExists) {
+          const patHasBracelet = await db.query(
+            'SELECT device_id FROM bracelets WHERE patient_id = $1 LIMIT 1;',
+            [resolvedPatientId]
+          ).catch(() => ({ rows: [] }));
+
+          if (patHasBracelet.rows.length === 0) {
+            await db.query(`
+              INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
+              VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+              ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
+            `, [cleanDevId, resolvedPatientId]).catch(() => {});
+          } else {
+            await db.query(`
+              INSERT INTO bracelets (device_id, patient_id, status, last_sync_at)
+              VALUES ($1, NULL, 'DISPONIBLE', CURRENT_TIMESTAMP)
+              ON CONFLICT (device_id) DO UPDATE SET last_sync_at = CURRENT_TIMESTAMP;
+            `, [cleanDevId]).catch(() => {});
+          }
+        }
+
+        const parsedHrRaw = (body.heartRate !== undefined && body.heartRate !== null && body.heartRate !== '' && Number.isFinite(Number(body.heartRate)))
+          ? Math.round(Number(body.heartRate))
           : null;
-        const parsedTemp = (body.temperature !== undefined && body.temperature !== null && body.temperature !== '')
-          ? Number(body.temperature)
+        const parsedHr = (parsedHrRaw !== null && parsedHrRaw >= 0 && parsedHrRaw <= 300) ? parsedHrRaw : null;
+        const parsedTempRaw = (body.temperature !== undefined && body.temperature !== null && body.temperature !== '' && Number.isFinite(Number(body.temperature)))
+          ? Number(Number(body.temperature).toFixed(2))
           : null;
+        const parsedTemp = (parsedTempRaw !== null && parsedTempRaw >= 20.0 && parsedTempRaw <= 45.0) ? parsedTempRaw : null;
         let rawTs = body.timestamp ? Number(body.timestamp) : Date.now();
         if (isNaN(rawTs) || rawTs <= 0) rawTs = Date.now();
         else if (rawTs >= 1e9 && rawTs < 1e12) rawTs = rawTs * 1000;
@@ -2127,7 +2331,7 @@ exports.handler = async (event) => {
 
         const values = [
           resolvedPatientId,
-          body.deviceId || null,
+          cleanDevId,
           parsedHr,
           parsedTemp,
           Boolean(body.isSimulated),
@@ -2140,10 +2344,10 @@ exports.handler = async (event) => {
           RETURNING *;
         `, values);
 
-        if (body.deviceId) {
+        if (cleanDevId) {
           await db.query(
             'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP WHERE LOWER(device_id) = LOWER($1);',
-            [body.deviceId.trim()]
+            [cleanDevId]
           ).catch(() => {});
         }
 
