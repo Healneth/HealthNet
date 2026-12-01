@@ -90,7 +90,7 @@ export function mapDbPatientToState(dbPatient: ApiPatient): PatientData {
     : (dbPatient.height && dbPatient.height !== '0' && dbPatient.height !== '—' ? String(dbPatient.height) : '—')
 
   return {
-    deviceId: dbPatient.device_id,
+    deviceId: dbPatient.device_id || dbPatient.id || 'SIN-BRAZALETE',
     patientId: dbPatient.id,
     patientName,
     profile: {

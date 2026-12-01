@@ -65,7 +65,7 @@ export const PRECONFIGURED_USERS: Record<string, PreconfiguredUser> = {
   // 2. ROL: DOCTOR
   'doctor@healthnet.com': {
     id: 'a0000000-0000-0000-0000-000000000002',
-    password: 'Doctor1234!',
+    password: 'Doctor12345!',
     role: 'doctor',
     fullName: 'Dr. Roberto Sánchez',
     phoneNumber: '+52 664 234 5678',
@@ -257,7 +257,7 @@ export async function login(email: string, password: string): Promise<AuthUser> 
         const validPasswords = [
           preconfigured?.password,
           'Admin1234!',
-          'Doctor1234!',
+          'Doctor12345!',
           'Enfermero1234!',
           'Demo1234!',
           'Healthnet123!',
@@ -301,7 +301,7 @@ export async function login(email: string, password: string): Promise<AuthUser> 
     const validPasswords = [
       preconfigured?.password,
       'Admin1234!',
-      'Doctor1234!',
+      'Doctor12345!',
       'Enfermero1234!',
       'Demo1234!',
       'Healthnet123!',

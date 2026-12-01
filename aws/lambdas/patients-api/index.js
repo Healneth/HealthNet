@@ -446,13 +446,15 @@ let isCognitoSeeded = false;
 async function seedCognitoDefaults() {
   if (isCognitoSeeded || !cognitoClient || !AdminCreateUserCommand) return;
   const defaultAccounts = [
-    { email: 'enfermero@healthnet.com', name: 'Enf. Carlos Domínguez', role: 'nurse' },
-    { email: 'doctor@healthnet.com', name: 'Dr. Roberto Sánchez', role: 'doctor' },
-    { email: 'admin@healthnet.com', name: 'Lic. Laura Martínez', role: 'admin' },
+    { email: 'admin@healthnet.com', name: 'Lic. Laura Martínez', role: 'admin', password: 'Admin1234!' },
+    { email: 'doctor@healthnet.com', name: 'Dr. Roberto Sánchez', role: 'doctor', password: 'Doctor12345!' },
+    { email: 'enfermero@healthnet.com', name: 'Enf. Carlos Domínguez', role: 'nurse', password: 'Enfermero1234!' },
   ];
 
   for (const acc of defaultAccounts) {
     try {
+      // Si el usuario ya existe en Cognito, AdminCreateUser lanza UsernameExistsException
+      // y NO se toca ni sobrescribe su contraseña actual.
       await withTimeout(cognitoClient.send(new AdminCreateUserCommand({
         UserPoolId: USER_POOL_ID,
         Username: acc.email,
@@ -463,18 +465,18 @@ async function seedCognitoDefaults() {
           { Name: 'custom:role', Value: acc.role },
         ],
         MessageAction: 'SUPPRESS',
-      })), 2500, 'Cognito seed timeout').catch(() => {});
+      })), 2500, 'Cognito seed timeout');
 
       if (AdminSetUserPasswordCommand) {
         await withTimeout(cognitoClient.send(new AdminSetUserPasswordCommand({
           UserPoolId: USER_POOL_ID,
           Username: acc.email,
-          Password: 'HealthNet2024!',
+          Password: acc.password,
           Permanent: true,
         })), 2500, 'Cognito seed pw timeout').catch(() => {});
       }
     } catch (e) {
-      // Ignorar si el usuario ya existe
+      // Si ya existe en Cognito (UsernameExistsException), se respeta su contraseña actual
     }
   }
   isCognitoSeeded = true;
@@ -489,7 +491,7 @@ async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
   }
   if (idOrDeviceId) {
     const cleanDev = idOrDeviceId.toString().trim();
-    const bRes = await db.query('SELECT patient_id FROM bracelets WHERE device_id = $1 LIMIT 1;', [cleanDev]);
+    const bRes = await db.query('SELECT patient_id FROM bracelets WHERE LOWER(device_id) = LOWER($1) LIMIT 1;', [cleanDev]);
     if (bRes.rows.length > 0 && bRes.rows[0].patient_id) {
       return bRes.rows[0].patient_id;
     }
@@ -780,21 +782,25 @@ async function getAlertsList(db) {
  * Procesa evento de emergencia / botón físico PBS-33B desde IoT Core o API
  */
 async function processEmergencyEvent(db, payload) {
-  const cleanDeviceId = (payload.deviceId || payload.device_id || '').toString().trim();
+  let cleanDeviceId = (payload.deviceId || payload.device_id || payload.topicDeviceId || '').toString().trim();
+  if (!cleanDeviceId && typeof payload.topic === 'string') {
+    const tParts = payload.topic.split('/');
+    if (tParts.length >= 3) cleanDeviceId = tParts[2].trim();
+  }
   const cleanEventId = (payload.eventId || payload.event_id || '').toString().trim() || null;
 
   if (!cleanDeviceId) {
     throw new Error('deviceId es requerido para procesar evento de emergencia');
   }
 
-  // Buscar paciente vinculado al brazalete
+  // Buscar paciente vinculado al brazalete (insensible a mayúsculas/minúsculas)
   const patRes = await db.query(`
     SELECT p.id, p.full_name, p.room_number, p.floor, p.assigned_nurse_id, p.contact_phone,
            u.full_name AS default_nurse_name, u.phone_number AS default_nurse_phone
     FROM bracelets b
     JOIN patients p ON b.patient_id::text = p.id::text
     LEFT JOIN users u ON p.assigned_nurse_id::text = u.id::text
-    WHERE b.device_id = $1
+    WHERE LOWER(b.device_id) = LOWER($1)
     LIMIT 1;
   `, [cleanDeviceId]);
 
@@ -887,24 +893,321 @@ async function processEmergencyEvent(db, payload) {
   };
 }
 
-exports.handler = async (event) => {
-  console.log('HTTP Event received:', JSON.stringify({
-    path: event.path,
-    resource: event.resource,
-    httpMethod: event.httpMethod,
-  }));
+/**
+ * Procesa telemetría periódica enviada directamente desde AWS IoT Core (healthnet/devices/+/telemetry)
+ * y la persiste directamente en PostgreSQL (clinical_measurements + bracelets.last_sync_at),
+ * sin depender de que el navegador esté abierto.
+ */
+async function processTelemetryEvent(db, payload) {
+  let cleanDeviceId = (payload.deviceId || payload.device_id || payload.topicDeviceId || '').toString().trim();
+  if (!cleanDeviceId && typeof payload.topic === 'string') {
+    const tParts = payload.topic.split('/');
+    if (tParts.length >= 3) cleanDeviceId = tParts[2].trim();
+  }
 
-  const method = (event.httpMethod || 'GET').toUpperCase();
-  if (method === 'OPTIONS') {
+  if (!cleanDeviceId) {
+    throw new Error('deviceId es requerido para procesar telemetría IoT');
+  }
+
+  // Resolver paciente vinculado al brazalete (tolerante a mayúsculas/minúsculas)
+  let resolvedPatientId = await resolvePatientUuid(db, payload.patientId || payload.patient_id, payload.patientName);
+  if (!resolvedPatientId) {
+    resolvedPatientId = await resolvePatientUuid(db, cleanDeviceId);
+  }
+
+  // Buscar el device_id canónico en la tabla bracelets si ya existe con otro casing
+  const existingBracelet = await db.query(
+    'SELECT device_id, patient_id FROM bracelets WHERE LOWER(device_id) = LOWER($1) LIMIT 1;',
+    [cleanDeviceId]
+  );
+  if (existingBracelet.rows.length > 0) {
+    cleanDeviceId = existingBracelet.rows[0].device_id;
+    if (!resolvedPatientId && existingBracelet.rows[0].patient_id) {
+      resolvedPatientId = existingBracelet.rows[0].patient_id;
+    }
+  }
+
+  // Si todavía no tiene paciente vinculado, asociar al primer paciente activo para no perder telemetría física
+  if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
+    const firstPat = await db.query(
+      'SELECT id FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;'
+    );
+    if (firstPat.rows.length > 0) {
+      resolvedPatientId = firstPat.rows[0].id;
+    }
+  }
+
+  if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
+    throw new Error(`No existe un paciente activo para vincular la telemetría de ${cleanDeviceId}`);
+  }
+
+  // Registrar o actualizar última sincronización del brazalete
+  await db.query(`
+    INSERT INTO bracelets (device_id, patient_id, status, assigned_at, last_sync_at)
+    VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    ON CONFLICT (device_id) DO UPDATE SET
+      last_sync_at = CURRENT_TIMESTAMP,
+      patient_id = COALESCE(bracelets.patient_id, EXCLUDED.patient_id);
+  `, [cleanDeviceId, resolvedPatientId]).catch(() => {});
+
+  const rawHr = payload.heartRate ?? payload.heart_rate ?? payload.bpm;
+  const rawTemp = payload.temperature ?? payload.temp;
+  const rawBat = payload.batteryLevel ?? payload.battery_level ?? payload.battery;
+  const fallDetected = Boolean(payload.fallDetected ?? payload.fall_detected ?? false);
+  const emergencyPressed = Boolean(
+    payload.emergencyButtonPressed ??
+    payload.emergency_pressed ??
+    payload.pressed ??
+    payload.emergencyButton?.pressed ??
+    false
+  );
+  const isSimulated = Boolean(payload.isSimulated ?? payload.is_simulated ?? false);
+
+  const parsedHr = (rawHr !== undefined && rawHr !== null && rawHr !== '' && Number.isFinite(Number(rawHr)))
+    ? Math.round(Number(rawHr))
+    : null;
+  const parsedTemp = (rawTemp !== undefined && rawTemp !== null && rawTemp !== '' && Number.isFinite(Number(rawTemp)))
+    ? Number(Number(rawTemp).toFixed(2))
+    : null;
+  const parsedBat = (rawBat !== undefined && rawBat !== null && rawBat !== '' && Number.isFinite(Number(rawBat)))
+    ? Math.round(Number(rawBat))
+    : 100;
+
+  // Sanitizar timestamp (evita fechas de 1970 cuando el ESP32 no tiene NTP)
+  let rawTs = payload.timestamp ? Number(payload.timestamp) : Date.now();
+  if (isNaN(rawTs) || rawTs <= 0) rawTs = Date.now();
+  else if (rawTs >= 1e9 && rawTs < 1e12) rawTs = rawTs * 1000;
+  else if (rawTs < 1577836800000 || rawTs > Date.now() + 86400000) rawTs = Date.now();
+  const measuredTime = new Date(rawTs);
+
+  // Deduplicación de 3s para evitar filas repetidas si el navegador y la regla IoT envían la misma lectura
+  const dupCheck = await db.query(`
+    SELECT * FROM clinical_measurements
+    WHERE patient_id = $1
+      AND COALESCE(measured_at, recorded_at) >= NOW() - INTERVAL '3 seconds'
+      AND heart_rate IS NOT DISTINCT FROM $2
+      AND temperature IS NOT DISTINCT FROM $3
+    ORDER BY COALESCE(measured_at, recorded_at) DESC
+    LIMIT 1;
+  `, [resolvedPatientId, parsedHr, parsedTemp]).catch(() => ({ rows: [] }));
+
+  const insRes = dupCheck.rows.length > 0
+    ? { rows: dupCheck.rows }
+    : await db.query(`
+        INSERT INTO clinical_measurements (
+          patient_id, device_id, heart_rate, temperature,
+          fall_detected, emergency_pressed, is_simulated, battery_level,
+          measured_at, recorded_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+        RETURNING *;
+      `, [
+        resolvedPatientId,
+        cleanDeviceId,
+        parsedHr,
+        parsedTemp,
+        fallDetected,
+        emergencyPressed,
+        isSimulated,
+        parsedBat,
+        measuredTime,
+      ]);
+
+  // Evaluar umbrales clínicos del paciente y crear alerta + ticket automático (con deduplicación de 5 min)
+  const triggeredAlerts = [];
+  try {
+    const patRes = await db.query(`
+      SELECT p.full_name, p.room_number, p.floor, p.assigned_nurse_id,
+             u.full_name AS assigned_nurse_name,
+             COALESCE(pt.hr_min, 50) AS hr_min,
+             COALESCE(pt.hr_max, 110) AS hr_max,
+             COALESCE(pt.temp_max, 38.0) AS temp_max
+      FROM patients p
+      LEFT JOIN users u ON p.assigned_nurse_id::text = u.id::text
+      LEFT JOIN patient_thresholds pt ON pt.patient_id::text = p.id::text
+      WHERE p.id = $1
+      LIMIT 1;
+    `, [resolvedPatientId]);
+
+    if (patRes.rows.length > 0) {
+      const pat = patRes.rows[0];
+      const candidates = [];
+      if (fallDetected) {
+        candidates.push({
+          type: 'fall',
+          title: 'Detección de Caída / Impacto Biomecánico',
+          severity: 'CRITICA',
+          clinicalValue: 'Impacto Acelerométrico',
+          message: `¡Caída detectada en ${pat.full_name}!`,
+        });
+      }
+      if (parsedHr !== null && parsedHr > Number(pat.hr_max)) {
+        candidates.push({
+          type: 'high_hr',
+          title: 'Taquicardia / Pulso Elevado',
+          severity: parsedHr > Number(pat.hr_max) + 30 ? 'CRITICA' : 'ALTA',
+          clinicalValue: `${parsedHr} bpm`,
+          message: `Ritmo cardíaco elevado en ${pat.full_name}: ${parsedHr} bpm`,
+        });
+      }
+      if (parsedHr !== null && parsedHr > 0 && parsedHr < Number(pat.hr_min)) {
+        candidates.push({
+          type: 'low_hr',
+          title: 'Bradicardia / Pulso Bajo',
+          severity: parsedHr < Number(pat.hr_min) - 15 ? 'CRITICA' : 'ALTA',
+          clinicalValue: `${parsedHr} bpm`,
+          message: `Ritmo cardíaco bajo en ${pat.full_name}: ${parsedHr} bpm`,
+        });
+      }
+      if (parsedTemp !== null && parsedTemp > Number(pat.temp_max)) {
+        candidates.push({
+          type: 'high_temp',
+          title: 'Hipertermia / Alza Térmica',
+          severity: parsedTemp >= 39.0 ? 'ALTA' : 'MEDIA',
+          clinicalValue: `${parsedTemp.toFixed(1)} °C`,
+          message: `Temperatura corporal elevada en ${pat.full_name}: ${parsedTemp.toFixed(1)}°C`,
+        });
+      }
+
+      const currentShift = getCurrentShift();
+      for (const cand of candidates) {
+        const recentDup = await db.query(`
+          SELECT id FROM alerts
+          WHERE patient_id = $1
+            AND (type = $2 OR alert_type = $2)
+            AND created_at >= NOW() - INTERVAL '5 minutes'
+          LIMIT 1;
+        `, [resolvedPatientId, cand.type]).catch(() => ({ rows: [] }));
+
+        if (recentDup.rows.length === 0) {
+          const folio = generateFolio('IOT');
+          const created = await insertAlertSafe(db, {
+            folio,
+            patientId: resolvedPatientId,
+            deviceId: cleanDeviceId,
+            type: cand.type,
+            title: cand.title,
+            severity: cand.severity,
+            shiftType: currentShift,
+            message: cand.message,
+            status: 'PENDIENTE',
+            nurseId: pat.assigned_nurse_id || null,
+            clinicalValue: cand.clinicalValue,
+          });
+          if (created) {
+            triggeredAlerts.push(created);
+            // Sincronizar también en tickets para que la bandeja clínica lo vea de inmediato
+            await db.query(`
+              INSERT INTO tickets (
+                folio, alert_id, origin, patient_id, patient_uuid, patient_name, room_number, floor,
+                device_id, alert_type, title, description, clinical_value, criticality, shift_type, status,
+                assigned_nurse_id, assigned_nurse_name, is_unassigned
+              ) VALUES (
+                $1, $2, 'SENSOR_IOT', $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12, $13, $14, 'recibido',
+                $15, $16, $17
+              )
+              ON CONFLICT (folio) DO NOTHING;
+            `, [
+              folio,
+              created.id ? created.id.toString() : folio,
+              resolvedPatientId,
+              resolvedPatientId,
+              pat.full_name || 'Paciente',
+              pat.room_number || 'Hab. 101',
+              pat.floor || 'Piso 1',
+              cleanDeviceId,
+              cand.type,
+              cand.title,
+              cand.message,
+              cand.clinicalValue,
+              cand.severity,
+              currentShift,
+              pat.assigned_nurse_id || null,
+              pat.assigned_nurse_name || null,
+              !pat.assigned_nurse_id,
+            ]).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (threshErr) {
+    console.warn('[processTelemetryEvent] Warning evaluando umbrales:', threshErr.message);
+  }
+
+  let emergencyResult = null;
+  if (emergencyPressed) {
+    emergencyResult = await processEmergencyEvent(db, { ...payload, deviceId: cleanDeviceId }).catch((e) => {
+      console.warn('[processTelemetryEvent] Warning procesando emergencia:', e.message);
+      return null;
+    });
+  }
+
+  return {
+    success: true,
+    mode: 'IOT_TELEMETRY',
+    deviceId: cleanDeviceId,
+    patientId: resolvedPatientId,
+    measurement: insRes.rows[0],
+    triggeredAlertsCount: triggeredAlerts.length,
+    emergency: emergencyResult,
+  };
+}
+
+exports.handler = async (event) => {
+  const isHttpEvent = Boolean(event && (event.httpMethod || event.requestContext?.http?.method));
+
+  if (isHttpEvent) {
+    console.log('HTTP Event received:', JSON.stringify({
+      path: event.path,
+      resource: event.resource,
+      httpMethod: event.httpMethod,
+    }));
+  } else {
+    console.log('Direct / AWS IoT Event received:', JSON.stringify({
+      deviceId: event?.deviceId || event?.device_id || event?.topicDeviceId || null,
+      topic: event?.topic || null,
+      eventType: event?.eventType || null,
+      heartRate: event?.heartRate ?? event?.heart_rate ?? event?.bpm ?? null,
+      temperature: event?.temperature ?? event?.temp ?? null,
+      keys: event ? Object.keys(event) : [],
+    }));
+  }
+
+  const method = (event?.httpMethod || event?.requestContext?.http?.method || 'GET').toUpperCase();
+  if (isHttpEvent && method === 'OPTIONS') {
     return { statusCode: 200, headers: CORS_HEADERS, body: '' };
   }
 
   // Invocación directa desde regla de AWS IoT Core (sin httpMethod)
-  if (!event.httpMethod && (event.deviceId || event.device_id)) {
+  if (!isHttpEvent) {
+    const hasDevice = Boolean(
+      event?.deviceId ||
+      event?.device_id ||
+      event?.topicDeviceId ||
+      (typeof event?.topic === 'string' && event.topic.includes('healthnet/devices/'))
+    );
+    if (!hasDevice) {
+      return response(200, {
+        status: 'ok',
+        service: 'healthnet-patients-api',
+        message: 'Health check / invocación directa sin payload de dispositivo.',
+      });
+    }
+
     const db = await pool.connect();
     try {
       await ensureSchemaCompatibility(db);
-      const result = await processEmergencyEvent(db, event);
+
+      const isEmergencyTopic = typeof event.topic === 'string' && event.topic.endsWith('/emergency');
+      const isEmergencyOnly =
+        isEmergencyTopic ||
+        event.eventType === 'EMERGENCY_BUTTON' ||
+        (event.pressed === true && event.heartRate === undefined && event.temperature === undefined && event.bpm === undefined && event.temp === undefined);
+
+      const result = isEmergencyOnly
+        ? await processEmergencyEvent(db, event)
+        : await processTelemetryEvent(db, event);
+
       return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(result) };
     } catch (err) {
       console.error('IoT Event error:', err);
@@ -1293,6 +1596,22 @@ exports.handler = async (event) => {
           ? (body.nurseId || body.assigned_nurse_id)
           : null;
         const alertType = body.type || body.alertType || 'VITAL_SIGN';
+
+        // Deduplicación de 5 min para alertas biométricas (evita duplicados entre regla IoT y frontend)
+        if (!['emergency_button', 'EMERGENCY_BUTTON'].includes(alertType)) {
+          const dupAlert = await db.query(`
+            SELECT * FROM alerts
+            WHERE patient_id = $1
+              AND (LOWER(COALESCE(type, '')) = LOWER($2) OR LOWER(COALESCE(alert_type, '')) = LOWER($2))
+              AND created_at >= NOW() - INTERVAL '5 minutes'
+            ORDER BY created_at DESC
+            LIMIT 1;
+          `, [resolvedPatientId, alertType]).catch(() => ({ rows: [] }));
+
+          if (dupAlert.rows.length > 0) {
+            return response(200, dupAlert.rows[0]);
+          }
+        }
 
         const createdAlert = await insertAlertSafe(db, {
           folio,
@@ -1791,6 +2110,21 @@ exports.handler = async (event) => {
         else if (rawTs < 1577836800000 || rawTs > Date.now() + 86400000) rawTs = Date.now();
         const measuredTime = new Date(rawTs);
 
+        // Deduplicación de 3s para evitar lecturas duplicadas entre regla IoT Core y navegadores conectados por MQTT
+        const dupMeas = await db.query(`
+          SELECT * FROM clinical_measurements
+          WHERE patient_id = $1
+            AND COALESCE(measured_at, recorded_at) >= NOW() - INTERVAL '3 seconds'
+            AND heart_rate IS NOT DISTINCT FROM $2
+            AND temperature IS NOT DISTINCT FROM $3
+          ORDER BY COALESCE(measured_at, recorded_at) DESC
+          LIMIT 1;
+        `, [resolvedPatientId, parsedHr, parsedTemp]).catch(() => ({ rows: [] }));
+
+        if (dupMeas.rows.length > 0) {
+          return response(200, dupMeas.rows[0]);
+        }
+
         const values = [
           resolvedPatientId,
           body.deviceId || null,
@@ -1808,7 +2142,7 @@ exports.handler = async (event) => {
 
         if (body.deviceId) {
           await db.query(
-            'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP WHERE device_id = $1;',
+            'UPDATE bracelets SET last_sync_at = CURRENT_TIMESTAMP WHERE LOWER(device_id) = LOWER($1);',
             [body.deviceId.trim()]
           ).catch(() => {});
         }

@@ -214,7 +214,7 @@ export default function LoginPage() {
       setPassword('Admin1234!')
     } else if (role === 'doctor') {
       setEmail('doctor@healthnet.com')
-      setPassword('Doctor1234!')
+      setPassword('Doctor12345!')
     } else {
       setEmail('enfermero@healthnet.com')
       setPassword('Enfermero1234!')
