@@ -130,11 +130,14 @@ export default function AlertsPage() {
 
   // Normalización de estados y propiedades del ticket
   const normalizeStatus = (t: Alert): TicketStatus => {
-    if (t.status === 'completado' || t.currentStatus === 'completado' || t.currentStatus === 'ATENDIDA' || t.status === 'attended' || t.acknowledged) {
+    if (t.status === 'completado' || t.currentStatus === 'completado' || t.currentStatus === 'ATENDIDA' || t.status === 'attended') {
       return 'completado'
     }
     if (t.status === 'en_progreso' || t.currentStatus === 'en_progreso' || t.currentStatus === 'EN_ATENCION') {
       return 'en_progreso'
+    }
+    if (t.acknowledged) {
+      return 'completado'
     }
     return 'recibido'
   }

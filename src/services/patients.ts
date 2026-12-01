@@ -304,36 +304,41 @@ class PatientsService {
       }
 
       const data = await response.json()
-      return data.map((a: any) => ({
-        id: a.id,
-        folio: a.folio || `TCK-${new Date(a.created_at || Date.now()).getFullYear()}-${String(a.id).slice(-4)}`,
-        deviceId: a.device_id,
-        patientId: a.patient_id,
-        patientName: a.patient_name,
-        roomNumber: a.room_number,
-        floor: a.floor,
-        type: a.type,
-        title: a.title || a.message,
-        description: a.description || a.message,
-        criticality: a.criticality || (a.type === 'fall' ? 'CRITICA' : 'MEDIA'),
-        clinicalValue: a.clinical_value,
-        message: a.message,
-        timestamp: Number(a.timestamp || (a.created_at ? new Date(a.created_at).getTime() : Date.now())),
-        acknowledged: Boolean(a.acknowledged),
-        status: a.status || (a.acknowledged ? 'completado' : 'recibido'),
-        currentStatus: a.current_status || (a.acknowledged ? 'completado' : 'recibido'),
-        assignedTo: a.assigned_to || a.assigned_nurse_name,
-        assignedNurseName: a.assigned_nurse_name || a.assigned_to,
-        nurseId: a.assigned_nurse_id || a.nurse_id,
-        isUnassigned: Boolean(a.is_unassigned || (!a.assigned_to && !a.assigned_nurse_name)),
-        originalNurseId: a.original_nurse_id,
-        originalNurseName: a.original_nurse_name,
-        shiftType: a.shift_type || 'matutino',
-        notes: a.notes || [],
-        transfers: a.transfers || [],
-        activityLog: a.activity_log || [],
-        resolutionNotes: a.resolution_notes,
-      }))
+      return data.map((a: any) => {
+        const rawStatus = String(a.status || a.current_status || '').toUpperCase()
+        const isCompleted = rawStatus === 'ATENDIDA' || rawStatus === 'RESUELTA' || rawStatus === 'COMPLETADO'
+        const isInProgress = rawStatus === 'EN_ATENCION' || rawStatus === 'EN_PROCESO' || rawStatus === 'EN_PROGRESO'
+        return {
+          id: a.id,
+          folio: a.folio || `TCK-${new Date(a.created_at || Date.now()).getFullYear()}-${String(a.id).slice(-4)}`,
+          deviceId: a.device_id,
+          patientId: a.patient_id,
+          patientName: a.patient_name,
+          roomNumber: a.room_number,
+          floor: a.floor,
+          type: a.type,
+          title: a.title || a.message,
+          description: a.description || a.message,
+          criticality: a.criticality || (a.type === 'fall' ? 'CRITICA' : 'MEDIA'),
+          clinicalValue: a.clinical_value,
+          message: a.message,
+          timestamp: Number(a.timestamp || (a.created_at ? new Date(a.created_at).getTime() : Date.now())),
+          acknowledged: isCompleted,
+          status: isCompleted ? 'completado' : (isInProgress ? 'en_progreso' : 'recibido'),
+          currentStatus: isCompleted ? 'ATENDIDA' : (isInProgress ? 'EN_ATENCION' : 'PENDIENTE'),
+          assignedTo: a.assigned_to || a.assigned_nurse_name,
+          assignedNurseName: a.assigned_nurse_name || a.assigned_to,
+          nurseId: a.assigned_nurse_id || a.nurse_id,
+          isUnassigned: Boolean(a.is_unassigned || (!a.assigned_to && !a.assigned_nurse_name)),
+          originalNurseId: a.original_nurse_id,
+          originalNurseName: a.original_nurse_name,
+          shiftType: a.shift_type || 'matutino',
+          notes: a.notes || [],
+          transfers: a.transfers || [],
+          activityLog: a.activity_log || [],
+          resolutionNotes: a.resolution_notes,
+        }
+      })
     } catch (err) {
       console.error('[PatientsService] Error obteniendo alertas:', err)
       return []
@@ -377,7 +382,7 @@ class PatientsService {
         clinicalValue: t.clinical_value,
         message: t.description || t.title,
         timestamp: Number(t.timestamp || (t.created_at ? new Date(t.created_at).getTime() : Date.now())),
-        acknowledged: t.status === 'en_progreso' || t.status === 'resuelto' || t.status === 'completado',
+        acknowledged: t.status === 'resuelto' || t.status === 'completado',
         status: t.status || 'recibido',
         currentStatus: t.status || 'recibido',
         assignedTo: t.assigned_nurse_name || t.assigned_to,
