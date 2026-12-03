@@ -456,6 +456,20 @@ class PatientsService {
   }> {
     const cleanEventId = eventId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `ev-${Date.now()}`)
 
+    const store = getStoreState()
+    const localDev = store?.devices?.[deviceId]
+    const nurseInfo = getActiveNurseForPatientShift(deviceId)
+    const isUuid = (v?: string) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())
+    const candidatePatId = localDev?.patientId || localDev?.profile?.patientId || localDev?.profile?.id
+    const validPatientUuid = isUuid(candidatePatId) ? candidatePatId!.trim() : undefined
+    const resolvedPatientName = localDev?.patientName || localDev?.profile?.name
+    const resolvedNurseId = nurseInfo.hasAssignedNurse
+      ? nurseInfo.nurseId
+      : (isUuid(localDev?.profile?.assignedNurseId) ? localDev.profile.assignedNurseId : undefined)
+    const resolvedNurseName = nurseInfo.hasAssignedNurse
+      ? nurseInfo.nurseName
+      : localDev?.profile?.assignedNurseName
+
     let backendResult: any = null
 
     // 1. Si la API de AWS está configurada, intentar procesar en el backend central (/alerts)
@@ -472,7 +486,19 @@ class PatientsService {
             eventId: cleanEventId,
             timestamp: Date.now(),
             type: 'emergency_button',
-            origin: 'EMERGENCY_BUTTON'
+            origin: 'EMERGENCY_BUTTON',
+            severity: 'CRITICA',
+            criticality: 'CRITICA',
+            patientId: validPatientUuid,
+            patientName: resolvedPatientName,
+            roomNumber: localDev?.profile?.roomNumber,
+            floor: localDev?.profile?.floor,
+            shiftType: nurseInfo.shiftType,
+            nurseId: resolvedNurseId,
+            assignedNurseName: resolvedNurseName,
+            title: 'Emergencia Solicitada por Paciente (Pulsador PBS-33B)',
+            message: `¡Emergencia solicitada por paciente mediante pulsador PBS-33B (${resolvedPatientName || deviceId})!`,
+            clinicalValue: 'Pulsador PBS-33B Activado',
           })
         })
 
@@ -510,7 +536,6 @@ class PatientsService {
 
     // 2. Si el backend en la nube respondió satisfactoriamente, sincronizar store y retornar
     if (backendResult) {
-      const store = getStoreState()
       if (backendResult.alert && store?.addAlert) {
         store.addAlert(backendResult.alert)
       }
@@ -518,8 +543,7 @@ class PatientsService {
     }
 
     // 3. Fallback de validación clínica local estricta (mismas 7 reglas asistenciales):
-    const store = getStoreState()
-    const dev = store?.devices?.[deviceId]
+    const dev = localDev || store?.devices?.[deviceId]
 
     // Regla 1: Validar si el brazalete está registrado en el sistema
     if (!dev) {
@@ -532,7 +556,6 @@ class PatientsService {
     }
 
     // Regla 2: Asignación asistencial por turno exclusivo a enfermeros registrados
-    const nurseInfo = getActiveNurseForPatientShift(deviceId)
     const isUnassigned = !nurseInfo.hasAssignedNurse
     const currentShift = nurseInfo.shiftType
     const assignedNurseId = nurseInfo.nurseId || null
@@ -619,12 +642,17 @@ class PatientsService {
         origin: alert.origin || (alert.type === 'emergency_button' ? 'EMERGENCY_BUTTON' : 'SENSOR'),
         deviceId: alert.deviceId,
         patientId: alert.patientId,
+        patientName: alert.patientName,
+        roomNumber: alert.roomNumber,
+        floor: alert.floor,
         type: alert.type,
         title: alert.title,
+        severity: alert.criticality,
         criticality: alert.criticality,
         clinicalValue: alert.clinicalValue,
         shiftType: alert.shiftType,
         nurseId: alert.nurseId,
+        assignedNurseName: alert.assignedNurseName || alert.assignedTo,
         message: alert.message,
         timestamp: alert.timestamp,
         acknowledged: alert.acknowledged,
@@ -632,7 +660,10 @@ class PatientsService {
       }
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/alerts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json'
+        },
         body: JSON.stringify(payload)
       })
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)

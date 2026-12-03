@@ -997,12 +997,13 @@ async function processEmergencyEvent(db, payload) {
   `, [cleanDeviceId]);
 
   let patientUuid = null;
-  let patientName = 'Paciente';
-  let roomNumber = 'Hab. 101';
-  let floor = 'Piso 1';
-  let assignedNurseId = null;
-  let assignedNurseName = 'Sin asignar';
+  let patientName = (payload.patientName || payload.fullName || 'Paciente').toString().trim();
+  let roomNumber = (payload.roomNumber || 'Hab. 101').toString().trim();
+  let floor = (payload.floor || 'Piso 1').toString().trim();
+  let assignedNurseId = (payload.nurseId && isUuid(payload.nurseId)) ? payload.nurseId.trim() : null;
+  let assignedNurseName = (payload.assignedNurseName || '').toString().trim() || null;
   let recipientPhone = null;
+  let matchedExactPatient = false;
 
   if (patRes.rows.length > 0) {
     const patient = patRes.rows[0];
@@ -1010,22 +1011,75 @@ async function processEmergencyEvent(db, payload) {
     patientName = patient.full_name;
     roomNumber = patient.room_number || 'Sin habitación';
     floor = patient.floor || 'Piso 1';
-    assignedNurseId = patient.assigned_nurse_id || null;
-    assignedNurseName = patient.default_nurse_name || 'Sin asignar';
+    if (!assignedNurseId && patient.assigned_nurse_id) {
+      assignedNurseId = patient.assigned_nurse_id;
+      assignedNurseName = patient.default_nurse_name || assignedNurseName;
+    }
     recipientPhone = patient.default_nurse_phone || patient.contact_phone || null;
+    matchedExactPatient = true;
   } else {
-    // Si no está registrado, buscar el primer paciente activo
-    const pFirst = await db.query('SELECT id, full_name, room_number, floor FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE LIMIT 1;');
-    if (pFirst.rows.length > 0) {
-      patientUuid = pFirst.rows[0].id;
-      patientName = pFirst.rows[0].full_name;
-      roomNumber = pFirst.rows[0].room_number || roomNumber;
-      floor = pFirst.rows[0].floor || floor;
+    // Intentar resolver por payload.patientId o payload.patientName antes de usar el primer paciente activo
+    const fallbackByPayload = await resolvePatientUuid(db, payload.patientId || payload.patient_id, payload.patientName || null);
+    if (fallbackByPayload) {
+      const pByPayload = await db.query(`
+        SELECT p.id, p.full_name, p.room_number, p.floor, p.assigned_nurse_id, p.contact_phone,
+               u.full_name AS default_nurse_name, u.phone_number AS default_nurse_phone
+        FROM patients p
+        LEFT JOIN users u ON p.assigned_nurse_id::text = u.id::text
+        WHERE p.id = $1 LIMIT 1;
+      `, [fallbackByPayload]).catch(() => ({ rows: [] }));
+      if (pByPayload.rows.length > 0) {
+        const p = pByPayload.rows[0];
+        patientUuid = p.id;
+        patientName = p.full_name;
+        roomNumber = p.room_number || roomNumber;
+        floor = p.floor || floor;
+        if (!assignedNurseId && p.assigned_nurse_id) {
+          assignedNurseId = p.assigned_nurse_id;
+          assignedNurseName = p.default_nurse_name || assignedNurseName;
+        }
+        recipientPhone = p.default_nurse_phone || p.contact_phone || null;
+        matchedExactPatient = true;
+      }
+    }
+    if (!patientUuid) {
+      const pFirst = await db.query('SELECT id, full_name, room_number, floor FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;');
+      if (pFirst.rows.length > 0) {
+        patientUuid = pFirst.rows[0].id;
+        if (!payload.patientName) {
+          patientName = pFirst.rows[0].full_name;
+          roomNumber = pFirst.rows[0].room_number || roomNumber;
+          floor = pFirst.rows[0].floor || floor;
+        }
+      }
     }
   }
 
   const currentShift = (payload.shiftType || getCurrentShift()).toString().toLowerCase().trim();
-  const isUnassigned = !assignedNurseId;
+
+  // Prioridad 1 de enfermero: asignación activa del turno actual en patient_shift_assignments
+  const shiftNurseRes = await db.query(`
+    SELECT psa.nurse_id, u.full_name, u.phone_number
+    FROM patient_shift_assignments psa
+    LEFT JOIN users u ON psa.nurse_id::text = u.id::text
+    WHERE psa.active = TRUE
+      AND LOWER(COALESCE(psa.shift_type, '')) = LOWER($1::text)
+      AND (
+        LOWER(COALESCE(psa.patient_id::text, '')) = LOWER($2::text)
+        OR ($3::text IS NOT NULL AND $4::boolean = TRUE AND (psa.patient_uuid::text = $3::text OR psa.patient_id::text = $3::text))
+      )
+    ORDER BY psa.updated_at DESC NULLS LAST, psa.created_at DESC NULLS LAST
+    LIMIT 1;
+  `, [currentShift, cleanDeviceId, patientUuid || null, matchedExactPatient]).catch(() => ({ rows: [] }));
+
+  if (shiftNurseRes.rows.length > 0 && shiftNurseRes.rows[0].nurse_id) {
+    assignedNurseId = shiftNurseRes.rows[0].nurse_id;
+    assignedNurseName = shiftNurseRes.rows[0].full_name || assignedNurseName || 'Enfermero asignado';
+    if (shiftNurseRes.rows[0].phone_number) recipientPhone = shiftNurseRes.rows[0].phone_number;
+  }
+
+  const isUnassigned = !assignedNurseId && !assignedNurseName;
+  if (!assignedNurseName) assignedNurseName = 'Sin asignar';
   const folio = generateFolio('EMG');
   const alertTitle = payload.title || 'EMERGENCIA: Botón de Pánico Activado';
   const alertMsg = payload.message || `El paciente ${patientName} (${roomNumber}) activó alerta de emergencia desde ${cleanDeviceId}.`;
@@ -1117,10 +1171,12 @@ async function processTelemetryEvent(db, payload) {
     throw new Error('deviceId es requerido para procesar telemetría IoT');
   }
 
+  const explicitPatientName = (payload.patientName || payload.fullName || '').toString().trim() || null;
+
   // Resolver paciente vinculado al brazalete (tolerante a mayúsculas/minúsculas)
-  let resolvedPatientId = await resolvePatientUuid(db, payload.patientId || payload.patient_id, payload.patientName);
+  let resolvedPatientId = await resolvePatientUuid(db, payload.patientId || payload.patient_id, explicitPatientName);
   if (!resolvedPatientId) {
-    resolvedPatientId = await resolvePatientUuid(db, cleanDeviceId);
+    resolvedPatientId = await resolvePatientUuid(db, cleanDeviceId, explicitPatientName);
   }
 
   // Buscar el device_id canónico en la tabla bracelets si ya existe con otro casing
@@ -1135,8 +1191,10 @@ async function processTelemetryEvent(db, payload) {
     }
   }
 
+  const matchedExactPatient = Boolean(resolvedPatientId && isUuid(resolvedPatientId));
+
   // Si todavía no tiene paciente vinculado, asociar al primer paciente activo para no perder telemetría física
-  if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
+  if (!matchedExactPatient) {
     const firstPat = await db.query(
       'SELECT id FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;'
     );
@@ -1262,6 +1320,7 @@ async function processTelemetryEvent(db, payload) {
 
     if (patRes.rows.length > 0) {
       const pat = patRes.rows[0];
+      const effectivePatName = (matchedExactPatient || !explicitPatientName) ? pat.full_name : explicitPatientName;
       const candidates = [];
       if (fallDetected) {
         candidates.push({
@@ -1269,7 +1328,7 @@ async function processTelemetryEvent(db, payload) {
           title: 'Detección de Caída / Impacto Biomecánico',
           severity: 'CRITICA',
           clinicalValue: 'Impacto Acelerométrico',
-          message: `¡Caída detectada en ${pat.full_name}!`,
+          message: `¡Caída detectada en ${effectivePatName}!`,
         });
       }
       if (parsedHr !== null && parsedHr > Number(pat.hr_max)) {
@@ -1278,7 +1337,7 @@ async function processTelemetryEvent(db, payload) {
           title: 'Taquicardia / Pulso Elevado',
           severity: parsedHr > Number(pat.hr_max) + 30 ? 'CRITICA' : 'ALTA',
           clinicalValue: `${parsedHr} bpm`,
-          message: `Ritmo cardíaco elevado en ${pat.full_name}: ${parsedHr} bpm`,
+          message: `Ritmo cardíaco elevado en ${effectivePatName}: ${parsedHr} bpm`,
         });
       }
       if (parsedHr !== null && parsedHr > 0 && parsedHr < Number(pat.hr_min)) {
@@ -1287,7 +1346,7 @@ async function processTelemetryEvent(db, payload) {
           title: 'Bradicardia / Pulso Bajo',
           severity: parsedHr < Number(pat.hr_min) - 15 ? 'CRITICA' : 'ALTA',
           clinicalValue: `${parsedHr} bpm`,
-          message: `Ritmo cardíaco bajo en ${pat.full_name}: ${parsedHr} bpm`,
+          message: `Ritmo cardíaco bajo en ${effectivePatName}: ${parsedHr} bpm`,
         });
       }
       if (parsedTemp !== null && parsedTemp > Number(pat.temp_max)) {
@@ -1296,11 +1355,32 @@ async function processTelemetryEvent(db, payload) {
           title: 'Hipertermia / Alza Térmica',
           severity: parsedTemp >= 39.0 ? 'ALTA' : 'MEDIA',
           clinicalValue: `${parsedTemp.toFixed(1)} °C`,
-          message: `Temperatura corporal elevada en ${pat.full_name}: ${parsedTemp.toFixed(1)}°C`,
+          message: `Temperatura corporal elevada en ${effectivePatName}: ${parsedTemp.toFixed(1)}°C`,
         });
       }
 
       const currentShift = getCurrentShift();
+      // Resolver enfermero asignado al turno actual (prioridad 1: patient_shift_assignments, prioridad 2: enfermero de cabecera)
+      let shiftNurseId = matchedExactPatient ? (pat.assigned_nurse_id || null) : null;
+      let shiftNurseName = matchedExactPatient ? (pat.assigned_nurse_name || null) : null;
+      const shiftLookup = await db.query(`
+        SELECT psa.nurse_id, u.full_name
+        FROM patient_shift_assignments psa
+        LEFT JOIN users u ON psa.nurse_id::text = u.id::text
+        WHERE psa.active = TRUE
+          AND LOWER(COALESCE(psa.shift_type, '')) = LOWER($1::text)
+          AND (
+            LOWER(COALESCE(psa.patient_id::text, '')) = LOWER($2::text)
+            OR ($3::text IS NOT NULL AND $4::boolean = TRUE AND (psa.patient_uuid::text = $3::text OR psa.patient_id::text = $3::text))
+          )
+        ORDER BY psa.updated_at DESC NULLS LAST, psa.created_at DESC NULLS LAST
+        LIMIT 1;
+      `, [currentShift, cleanDeviceId, resolvedPatientId, matchedExactPatient]).catch(() => ({ rows: [] }));
+      if (shiftLookup.rows.length > 0 && shiftLookup.rows[0].nurse_id) {
+        shiftNurseId = shiftLookup.rows[0].nurse_id;
+        shiftNurseName = shiftLookup.rows[0].full_name || shiftNurseName;
+      }
+
       for (const cand of candidates) {
         const recentDup = await db.query(`
           SELECT id FROM alerts
@@ -1322,7 +1402,7 @@ async function processTelemetryEvent(db, payload) {
             shiftType: currentShift,
             message: cand.message,
             status: 'PENDIENTE',
-            nurseId: pat.assigned_nurse_id || null,
+            nurseId: shiftNurseId,
             clinicalValue: cand.clinicalValue,
           });
           if (created) {
@@ -1344,7 +1424,7 @@ async function processTelemetryEvent(db, payload) {
               created.id ? created.id.toString() : folio,
               resolvedPatientId,
               resolvedPatientId,
-              pat.full_name || 'Paciente',
+              effectivePatName || 'Paciente',
               pat.room_number || 'Hab. 101',
               pat.floor || 'Piso 1',
               cleanDeviceId,
@@ -1354,21 +1434,21 @@ async function processTelemetryEvent(db, payload) {
               cand.clinicalValue,
               cand.severity,
               currentShift,
-              pat.assigned_nurse_id || null,
-              pat.assigned_nurse_name || null,
-              !pat.assigned_nurse_id,
+              shiftNurseId,
+              shiftNurseName,
+              !shiftNurseId,
             ]).catch(() => { });
 
             if (cand.severity === 'CRITICA') {
               await sendCriticalAlertSms(db, {
-                patientId: resolvedPatientId,
+                patientId: matchedExactPatient ? resolvedPatientId : null,
                 deviceId: cleanDeviceId,
                 folio,
                 alertType: cand.type,
                 severity: cand.severity,
                 title: cand.title,
                 message: cand.message,
-                patientName: pat.full_name || 'Paciente',
+                patientName: effectivePatName || 'Paciente',
                 roomNumber: pat.room_number || '',
                 shiftType: currentShift,
               });
@@ -1895,17 +1975,21 @@ exports.handler = async (event) => {
 
       if (method === 'POST') {
         const cleanDev = (body.deviceId || body.device_id || '').toString().trim();
-        let resolvedPatientId = await resolvePatientUuid(db, body.patientId || body.patient_id, body.patientName);
+        const explicitPatientName = (body.patientName || body.fullName || '').toString().trim() || null;
+        let resolvedPatientId = await resolvePatientUuid(db, body.patientId || body.patient_id, explicitPatientName);
         if (!resolvedPatientId && cleanDev) {
-          resolvedPatientId = await resolvePatientUuid(db, cleanDev);
+          resolvedPatientId = await resolvePatientUuid(db, cleanDev, explicitPatientName);
         }
 
-        // Auto-vincular a paciente activo si es dispositivo nuevo o simulador (ej. ESP32-38)
-        if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
+        let matchedExactPatient = Boolean(resolvedPatientId && isUuid(resolvedPatientId));
+
+        // Si es un dispositivo del simulador aún no guardado en RDS, usar el primer paciente solo como FK de respaldo
+        // SIN secuestrar el brazalete ni sobrescribir el nombre real del paciente enviado en el payload.
+        if (!matchedExactPatient) {
           const firstPat = await db.query('SELECT id, full_name, room_number, floor FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;');
           if (firstPat.rows.length > 0) {
             resolvedPatientId = firstPat.rows[0].id;
-            if (cleanDev) {
+            if (cleanDev && !explicitPatientName) {
               await db.query(`
                 INSERT INTO bracelets (device_id, patient_id, status, assigned_at)
                 VALUES ($1, $2, 'ASIGNADO', CURRENT_TIMESTAMP)
@@ -1921,17 +2005,83 @@ exports.handler = async (event) => {
 
         const folio = body.folio || generateFolio('ALT');
         const eventId = body.eventId || body.event_id || null;
-        const severity = (body.severity || body.criticality || 'MEDIA').toUpperCase();
+        const alertType = body.type || body.alertType || 'VITAL_SIGN';
+        const isEmergencyType = ['emergency_button', 'EMERGENCY_BUTTON'].includes(alertType);
+        const severity = (body.severity || body.criticality || (isEmergencyType ? 'CRITICA' : 'MEDIA')).toUpperCase();
         const rawShift = (body.shiftType || getCurrentShift()).toString().toLowerCase().trim();
         const tckShift = ['matutino', 'vespertino', 'nocturno'].includes(rawShift) ? rawShift : 'matutino';
         const tckDeviceId = cleanDev || resolvedPatientId.toString();
-        const tckNurseId = (body.nurseId || body.assigned_nurse_id) && isUuid(body.nurseId || body.assigned_nurse_id)
-          ? (body.nurseId || body.assigned_nurse_id)
+
+        // Resolver datos del paciente y del enfermero responsable (turno actual -> enfermero de cabecera)
+        let tckPatientName = explicitPatientName || 'Paciente';
+        let tckRoomNumber = body.roomNumber || 'Sin hab.';
+        let tckFloor = body.floor || 'Piso 1';
+        let tckNurseId = (body.nurseId || body.assigned_nurse_id) && isUuid(body.nurseId || body.assigned_nurse_id)
+          ? (body.nurseId || body.assigned_nurse_id).trim()
           : null;
-        const alertType = body.type || body.alertType || 'VITAL_SIGN';
+        let tckNurseName = (body.assignedNurseName || body.assignedTo || '').toString().trim() || null;
+
+        try {
+          const patInfo = await db.query(`
+            SELECT p.full_name, p.room_number, p.floor, p.assigned_nurse_id,
+                   u.full_name AS assigned_nurse_name
+            FROM patients p
+            LEFT JOIN users u ON p.assigned_nurse_id::text = u.id::text
+            WHERE p.id = $1
+            LIMIT 1;
+          `, [resolvedPatientId]);
+
+          if (patInfo.rows.length > 0 && (matchedExactPatient || !explicitPatientName)) {
+            tckPatientName = patInfo.rows[0].full_name || tckPatientName;
+            tckRoomNumber = patInfo.rows[0].room_number || tckRoomNumber;
+            tckFloor = body.floor || patInfo.rows[0].floor || tckFloor;
+          }
+
+          // Prioridad 1: si no vino enfermero en el payload, buscar asignación activa del turno en patient_shift_assignments
+          if (!tckNurseId) {
+            const shiftRes = await db.query(`
+              SELECT psa.nurse_id, u.full_name
+              FROM patient_shift_assignments psa
+              LEFT JOIN users u ON psa.nurse_id::text = u.id::text
+              WHERE psa.active = TRUE
+                AND LOWER(COALESCE(psa.shift_type, '')) = LOWER($1::text)
+                AND (
+                  ($2::text IS NOT NULL AND LOWER(COALESCE(psa.patient_id::text, '')) = LOWER($2::text))
+                  OR ($3::text IS NOT NULL AND $4::boolean = TRUE AND (psa.patient_uuid::text = $3::text OR psa.patient_id::text = $3::text))
+                )
+              ORDER BY psa.updated_at DESC NULLS LAST, psa.created_at DESC NULLS LAST
+              LIMIT 1;
+            `, [tckShift, cleanDev || null, resolvedPatientId, matchedExactPatient]).catch(() => ({ rows: [] }));
+
+            if (shiftRes.rows.length > 0 && shiftRes.rows[0].nurse_id) {
+              tckNurseId = shiftRes.rows[0].nurse_id;
+              if (!tckNurseName && shiftRes.rows[0].full_name) {
+                tckNurseName = shiftRes.rows[0].full_name;
+              }
+            }
+          }
+
+          // Prioridad 2: enfermero de cabecera del paciente (solo si coincidió el paciente real)
+          if (!tckNurseId && matchedExactPatient && patInfo.rows.length > 0 && patInfo.rows[0].assigned_nurse_id) {
+            tckNurseId = patInfo.rows[0].assigned_nurse_id;
+            if (!tckNurseName && patInfo.rows[0].assigned_nurse_name) {
+              tckNurseName = patInfo.rows[0].assigned_nurse_name;
+            }
+          }
+
+          // Si tenemos UUID de enfermero pero falta el nombre, resolverlo desde users
+          if (tckNurseId && !tckNurseName) {
+            const uRes = await db.query('SELECT full_name FROM users WHERE id = $1 LIMIT 1;', [tckNurseId]).catch(() => ({ rows: [] }));
+            if (uRes.rows.length > 0) tckNurseName = uRes.rows[0].full_name;
+          }
+        } catch (lookupErr) {
+          console.warn('[POST /alerts] Warning resolviendo paciente/enfermero:', lookupErr.message);
+        }
+
+        const tckUnassigned = !tckNurseId && !tckNurseName;
 
         // Deduplicación de 5 min para alertas biométricas (evita duplicados entre regla IoT y frontend)
-        if (!['emergency_button', 'EMERGENCY_BUTTON'].includes(alertType)) {
+        if (!isEmergencyType) {
           const dupAlert = await db.query(`
             SELECT * FROM alerts
             WHERE patient_id = $1
@@ -1946,32 +2096,28 @@ exports.handler = async (event) => {
           }
         }
 
+        const resolvedTitle = body.title || (isEmergencyType ? 'EMERGENCIA: Botón de Pánico Activado' : 'Alerta de Signos Vitales');
+        const resolvedMessage = body.message || body.description || (isEmergencyType
+          ? `¡Emergencia solicitada por paciente mediante pulsador PBS-33B (${tckPatientName})!`
+          : 'Parámetro fuera de umbral.');
+
         const createdAlert = await insertAlertSafe(db, {
           folio,
           eventId,
           patientId: resolvedPatientId,
           deviceId: tckDeviceId,
           type: alertType,
-          title: body.title || 'Alerta de Signos Vitales',
+          title: resolvedTitle,
           severity,
           shiftType: tckShift,
-          message: body.message || body.description || 'Parámetro fuera de umbral.',
+          message: resolvedMessage,
           status: 'PENDIENTE',
           nurseId: tckNurseId,
-          clinicalValue: body.clinicalValue || null,
+          clinicalValue: body.clinicalValue || (isEmergencyType ? 'Pulsador PBS-33B Activado' : null),
         });
 
         // Sincronizar creación de ticket operativo
-        let tckPatientName = body.patientName || 'Paciente';
-        let tckRoomNumber = body.roomNumber || 'Sin hab.';
         try {
-          const patInfo = await db.query('SELECT full_name, room_number, floor FROM patients WHERE id = $1;', [resolvedPatientId]);
-          tckPatientName = patInfo.rows[0]?.full_name || tckPatientName;
-          tckRoomNumber = patInfo.rows[0]?.room_number || tckRoomNumber;
-          const tckFloor = body.floor || patInfo.rows[0]?.floor || 'Piso 1';
-          const tckNurseName = body.assignedNurseName || body.assignedTo || null;
-          const tckUnassigned = !tckNurseId;
-
           await db.query(`
             INSERT INTO tickets (
               folio, alert_id, origin, event_id, patient_id, patient_uuid, patient_name, room_number, floor,
@@ -1986,7 +2132,7 @@ exports.handler = async (event) => {
           `, [
             folio,
             createdAlert ? createdAlert.id.toString() : folio,
-            body.origin || 'SENSOR',
+            body.origin || (isEmergencyType ? 'EMERGENCY_BUTTON' : 'SENSOR'),
             eventId,
             resolvedPatientId,
             isUuid(resolvedPatientId) ? resolvedPatientId : null,
@@ -1995,9 +2141,9 @@ exports.handler = async (event) => {
             tckFloor,
             tckDeviceId,
             alertType,
-            body.title || alertType || 'Alerta Clínica',
-            body.message || body.description || body.title || 'Evento detectado',
-            body.clinicalValue || null,
+            resolvedTitle,
+            resolvedMessage,
+            body.clinicalValue || (isEmergencyType ? 'Pulsador PBS-33B Activado' : null),
             severity,
             tckShift,
             tckNurseId,
@@ -2010,20 +2156,33 @@ exports.handler = async (event) => {
 
         // Enviar SMS vía AWS SNS si la alerta es crítica (CRITICA / CRITICAL / EMERGENCY_BUTTON)
         const smsResult = await sendCriticalAlertSms(db, {
-          patientId: resolvedPatientId,
+          patientId: matchedExactPatient ? resolvedPatientId : null,
           deviceId: tckDeviceId,
           folio,
           alertType,
           severity,
-          title: body.title || 'Alerta Crítica',
-          message: body.message || body.description || 'Parámetro crítico detectado.',
+          title: resolvedTitle,
+          message: resolvedMessage,
           patientName: tckPatientName,
           roomNumber: tckRoomNumber,
           shiftType: tckShift,
           recipientPhone: body.recipientPhone || body.phoneNumber || null,
         });
 
-        const alertResponse = createdAlert ? { ...createdAlert, sms: smsResult } : { folio, status: 'PENDIENTE', sms: smsResult };
+        const alertResponse = {
+          ...(createdAlert || { folio, status: 'PENDIENTE' }),
+          folio,
+          deviceId: tckDeviceId,
+          patientId: resolvedPatientId,
+          patientName: tckPatientName,
+          roomNumber: tckRoomNumber,
+          floor: tckFloor,
+          shiftType: tckShift,
+          assignedNurseId: tckNurseId,
+          assignedNurseName: tckNurseName,
+          isUnassigned: tckUnassigned,
+          sms: smsResult,
+        };
         return response(201, alertResponse);
       }
 

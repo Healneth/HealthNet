@@ -369,6 +369,19 @@ export function assignPatientToNurseShift(params: {
   all.push(newAssignment)
   saveAllPatientShiftAssignments(all)
 
+  // Sincronizar asignación por turno con AWS RDS (/patient-shift-assignments)
+  if (isApiConfigured()) {
+    fetch(`${AWS_CONFIG.apiEndpoint}/patient-shift-assignments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-User-Role': 'admin',
+        'X-User-Id': params.assignedByUserId || 'admin',
+      },
+      body: JSON.stringify(newAssignment),
+    }).catch(err => console.warn('[patientAssignmentService] Error sincronizando asignación con AWS:', err))
+  }
+
   // Auditoría
   try {
     logAuditEvent({
@@ -409,6 +422,18 @@ export function withdrawPatientShiftAssignment(params: {
   }
 
   saveAllPatientShiftAssignments(all)
+
+  if (isApiConfigured()) {
+    fetch(`${AWS_CONFIG.apiEndpoint}/patient-shift-assignments/${encodeURIComponent(params.assignmentId)}/withdraw`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-User-Role': 'admin',
+        'X-User-Id': params.byUserId || 'admin',
+      },
+      body: JSON.stringify({ reason: params.reason }),
+    }).catch(err => console.warn('[patientAssignmentService] Error retirando asignación en AWS:', err))
+  }
 
   try {
     logAuditEvent({
