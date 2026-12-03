@@ -15,6 +15,7 @@ import {
   ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid
 } from 'recharts'
 import SmartwatchSimulator from '../components/SmartwatchSimulator'
+import TablePagination from '../components/TablePagination'
 import type { DeviceState } from '../types'
 
 export default function ProfilePage() {
@@ -202,6 +203,13 @@ export default function ProfilePage() {
   const [selectedId, setSelectedId] = useState<string>(paramDeviceId || devices[0]?.deviceId || '')
   const [globalSearch, setGlobalSearch] = useState('')
   const [filterCategory, setFilterCategory] = useState<'all' | 'archived' | 'Mujer' | 'Hombre'>('all')
+  const [patientsPage, setPatientsPage] = useState(1)
+  const [patientsPageSize, setPatientsPageSize] = useState(10)
+
+  // Reiniciar a página 1 al cambiar búsqueda o categoría de filtro
+  useEffect(() => {
+    setPatientsPage(1)
+  }, [globalSearch, filterCategory])
 
   const device = devices.find(d => d.deviceId === selectedId) || devices[0]
   const isArchived = Boolean(device?.isArchived || device?.profile?.isArchived)
@@ -660,7 +668,12 @@ export default function ProfilePage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredPatients.map(patient => {
+                    (() => {
+                      const totalPages = Math.max(1, Math.ceil(filteredPatients.length / patientsPageSize))
+                      const safePage = Math.min(Math.max(1, patientsPage), totalPages)
+                      const startIndex = (safePage - 1) * patientsPageSize
+                      return filteredPatients.slice(startIndex, startIndex + patientsPageSize)
+                    })().map(patient => {
                       const profile = patient.profile
 
                       return (
@@ -814,6 +827,20 @@ export default function ProfilePage() {
                 </tbody>
               </table>
             </div>
+
+            {filteredPatients.length > 0 && (
+              <TablePagination
+                currentPage={patientsPage}
+                totalItems={filteredPatients.length}
+                pageSize={patientsPageSize}
+                onPageChange={setPatientsPage}
+                onPageSizeChange={newSize => {
+                  setPatientsPageSize(newSize)
+                  setPatientsPage(1)
+                }}
+                itemName="pacientes"
+              />
+            )}
           </div>
         </div>
       )}
