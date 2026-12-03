@@ -11,12 +11,14 @@ import {
 } from 'recharts'
 import { HeartPulse, Thermometer, Activity } from 'lucide-react'
 import { useDeviceStore } from '../store/deviceStore'
+import type { DashboardPhysioPoint } from '../services/patients'
 
 type PeriodFilter = 'day' | 'week' | 'month' | 'year' | 'custom'
 
 interface PhysiologicalStatsChartProps {
   dateRange: { start: Date; end: Date; label: string }
   period: PeriodFilter
+  seriesFromDb?: DashboardPhysioPoint[]
   className?: string
 }
 
@@ -50,11 +52,11 @@ const CLINICAL_BASELINE = {
   ],
 }
 
-export function PhysiologicalStatsChart({ dateRange, period, className = '' }: PhysiologicalStatsChartProps) {
+export function PhysiologicalStatsChart({ dateRange, period, seriesFromDb, className = '' }: PhysiologicalStatsChartProps) {
   const [selectedMetric, setSelectedMetric] = useState<'heartRate' | 'temperature'>('heartRate')
   const devices = useDeviceStore(s => s.devices)
 
-  // Extraer lecturas reales en el rango temporal seleccionado
+  // Extraer lecturas reales en el rango temporal seleccionado (fallback en memoria)
   const realReadings = useMemo(() => {
     const list: Array<{ timestamp: number; bpm: number; temp: number }> = []
     const startTs = dateRange.start.getTime()
@@ -75,9 +77,28 @@ export function PhysiologicalStatsChart({ dateRange, period, className = '' }: P
   }, [devices, dateRange])
 
   // Agrupación y cálculo de estadísticos (Mínimo, Media, Máximo)
+  // Prioridad 1: Serie agregada directa desde Aurora RDS (soporta Día, Semana, Mes, Año y Personalizado)
+  // Prioridad 2: Lecturas locales en memoria
+  // Prioridad 3: Referencia basal para no dejar la gráfica vacía
   const chartData = useMemo(() => {
+    const validDb = (seriesFromDb || []).filter(
+      p => p && (p.bpmMean > 0 || p.tempMean > 0)
+    )
+    if (validDb.length >= 2) {
+      return validDb
+    }
+    if (validDb.length === 1) {
+      const only = validDb[0]
+      const baseKey = period === 'day' ? 'day' : period === 'month' || period === 'year' ? 'month' : 'week'
+      const baseline = CLINICAL_BASELINE[baseKey] || CLINICAL_BASELINE.week
+      // Mantener el punto real de Aurora en el primer bloque y completar el resto para que la línea sea legible
+      return [
+        only,
+        ...baseline.filter(b => b.time !== only.time).slice(0, Math.max(2, baseline.length - 1)),
+      ]
+    }
+
     if (realReadings.length < 3) {
-      // Usar datos basales correspondientes al periodo
       const key = period === 'day' ? 'day' : period === 'month' || period === 'year' ? 'month' : 'week'
       return CLINICAL_BASELINE[key] || CLINICAL_BASELINE.week
     }
@@ -113,7 +134,7 @@ export function PhysiologicalStatsChart({ dateRange, period, className = '' }: P
     })
 
     return result.length > 0 ? result : CLINICAL_BASELINE.week
-  }, [realReadings, period])
+  }, [seriesFromDb, realReadings, period])
 
   // Estadísticas globales del periodo para los indicadores numéricos rápidos
   const overallStats = useMemo(() => {
