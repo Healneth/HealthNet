@@ -662,9 +662,11 @@ class PatientsService {
   /**
    * Archiva un paciente en el backend cloud preservando su expediente
    */
-  async archivePatient(deviceId: string, reason?: string, archivedBy?: string, patientId?: string): Promise<void> {
+  async archivePatient(deviceId: string, reason?: string, archivedBy?: string, patientId?: string, patientName?: string): Promise<void> {
     if (!isApiConfigured()) return
-    const targetId = patientId || deviceId
+    const isUuid = (v?: string) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())
+    const validUuid = isUuid(patientId) ? patientId!.trim() : undefined
+    const targetId = validUuid || deviceId
     try {
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${encodeURIComponent(targetId)}/archive`, {
         method: 'PUT',
@@ -672,7 +674,7 @@ class PatientsService {
           ...getAuthHeaders(),
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ reason, archivedBy, patientId: patientId || undefined, deviceId })
+        body: JSON.stringify({ reason, archivedBy, patientId: validUuid, deviceId, patientName })
       })
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))
@@ -687,9 +689,11 @@ class PatientsService {
   /**
    * Reactiva un paciente archivado en el backend cloud
    */
-  async unarchivePatient(deviceId: string, patientId?: string): Promise<void> {
+  async unarchivePatient(deviceId: string, patientId?: string, patientName?: string): Promise<void> {
     if (!isApiConfigured()) return
-    const targetId = patientId || deviceId
+    const isUuid = (v?: string) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())
+    const validUuid = isUuid(patientId) ? patientId!.trim() : undefined
+    const targetId = validUuid || deviceId
     try {
       const response = await fetch(`${AWS_CONFIG.apiEndpoint}/patients/${encodeURIComponent(targetId)}/unarchive`, {
         method: 'PUT',
@@ -697,7 +701,7 @@ class PatientsService {
           ...getAuthHeaders(),
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ patientId: patientId || undefined, deviceId })
+        body: JSON.stringify({ patientId: validUuid, deviceId, patientName })
       })
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))

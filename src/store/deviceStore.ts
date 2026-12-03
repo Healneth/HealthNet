@@ -2229,7 +2229,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
     const resolvedPatientId = device.patientId || device.profile?.patientId || device.profile?.id
     try {
-      await patientsService.archivePatient(deviceId, reason, authUser?.fullName || 'Administrador', resolvedPatientId)
+      await patientsService.archivePatient(deviceId, reason, authUser?.fullName || 'Administrador', resolvedPatientId, device.patientName)
     } catch (err) {
       console.error('[Store] Error archivando paciente en la BD:', err)
     }
@@ -2294,7 +2294,7 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
 
     const resolvedPatientId = device.patientId || device.profile?.patientId || device.profile?.id
     try {
-      await patientsService.unarchivePatient(deviceId, resolvedPatientId)
+      await patientsService.unarchivePatient(deviceId, resolvedPatientId, device.patientName)
       await patientsService.savePatient(deviceId, updatedProfile, device.config || DEFAULT_CONFIG)
     } catch (err) {
       console.error('[Store] Error reactivando paciente en la BD:', err)

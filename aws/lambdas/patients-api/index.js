@@ -804,6 +804,173 @@ async function getAlertsList(db) {
 }
 
 /**
+ * Normaliza un número telefónico a formato E.164 (+52XXXXXXXXXX por defecto para 10 dígitos de México)
+ */
+function normalizePhoneToE164(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '—' || trimmed === '--' || trimmed === '-' || /sin tel/i.test(trimmed)) {
+    return null;
+  }
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (!digits || digits.length < 10) return null;
+
+  let normalized = null;
+  if (hasPlus) {
+    normalized = `+${digits}`;
+  } else if (digits.length === 10) {
+    normalized = `+52${digits}`;
+  } else if (digits.length === 12 && digits.startsWith('52')) {
+    normalized = `+${digits}`;
+  } else if (digits.length >= 11 && digits.length <= 15) {
+    normalized = `+${digits}`;
+  }
+
+  return normalized && /^\+[1-9]\d{9,14}$/.test(normalized) ? normalized : null;
+}
+
+/**
+ * Envía un SMS transaccional vía AWS SNS únicamente para alertas críticas,
+ * respetando notifications_active, prioridad de destinatarios y timeout defensivo (4s).
+ */
+async function sendCriticalAlertSms(db, {
+  patientId = null,
+  deviceId = null,
+  folio = '',
+  alertType = 'VITAL_SIGN',
+  severity = 'MEDIA',
+  title = 'Alerta Crítica',
+  message = '',
+  patientName = 'Paciente',
+  roomNumber = '',
+  shiftType = null,
+  recipientPhone = null,
+} = {}) {
+  const normSev = String(severity || '').toUpperCase().trim();
+  const normType = String(alertType || '').toUpperCase().trim();
+  const isCritical = normSev === 'CRITICA' || normSev === 'CRITICAL' || normType === 'EMERGENCY_BUTTON';
+
+  if (!isCritical) {
+    return { sent: false, phone: null, messageId: null, reason: 'NON_CRITICAL' };
+  }
+
+  if (!snsClient || !PublishCommand) {
+    console.warn(`[SNS SMS] Omitido (SDK SNS no disponible) | Folio: ${folio}`);
+    return { sent: false, phone: null, messageId: null, reason: 'SNS_SDK_UNAVAILABLE' };
+  }
+
+  try {
+    const activeShift = (shiftType || getCurrentShift()).toString().toLowerCase().trim();
+
+    // 1. Verificar que el paciente tenga notifications_active = TRUE y obtener teléfonos de respaldo
+    let notificationsActive = true;
+    let primaryNursePhone = null;
+    let emergencyContactPhone = null;
+    let resolvedName = patientName;
+    let resolvedRoom = roomNumber;
+
+    if (patientId && isUuid(patientId)) {
+      const patRes = await db.query(`
+        SELECT p.full_name, p.room_number, p.contact_phone,
+               u.phone_number AS assigned_nurse_phone,
+               COALESCE(pt.notifications_active, TRUE) AS notifications_active
+        FROM patients p
+        LEFT JOIN users u ON p.assigned_nurse_id::text = u.id::text
+        LEFT JOIN patient_thresholds pt ON pt.patient_id::text = p.id::text
+        WHERE p.id::text = $1::text
+        LIMIT 1;
+      `, [patientId]).catch(() => ({ rows: [] }));
+
+      if (patRes.rows.length > 0) {
+        const row = patRes.rows[0];
+        notificationsActive = row.notifications_active !== false;
+        primaryNursePhone = row.assigned_nurse_phone || null;
+        emergencyContactPhone = row.contact_phone || null;
+        if (row.full_name) resolvedName = row.full_name;
+        if (row.room_number) resolvedRoom = row.room_number;
+      }
+    }
+
+    if (!notificationsActive) {
+      console.log(`[SNS SMS] Omitido: notificaciones desactivadas para paciente ${patientId} | Folio: ${folio}`);
+      return { sent: false, phone: null, messageId: null, reason: 'NOTIFICATIONS_DISABLED' };
+    }
+
+    // 2. Resolver destinatario en orden de prioridad:
+    //    (a) Teléfono explícito del payload
+    let targetPhone = normalizePhoneToE164(recipientPhone);
+    let phoneSource = targetPhone ? 'payload' : null;
+
+    //    (b) Enfermero asignado al turno activo en patient_shift_assignments
+    if (!targetPhone && (patientId || deviceId)) {
+      const shiftRes = await db.query(`
+        SELECT u.phone_number
+        FROM patient_shift_assignments psa
+        JOIN users u ON psa.nurse_id::text = u.id::text
+        WHERE psa.active = TRUE
+          AND LOWER(COALESCE(psa.shift_type, '')) = LOWER($1::text)
+          AND (
+            ($2::text IS NOT NULL AND (psa.patient_uuid::text = $2::text OR psa.patient_id::text = $2::text))
+            OR ($3::text IS NOT NULL AND LOWER(psa.patient_id::text) = LOWER($3::text))
+          )
+        ORDER BY psa.updated_at DESC NULLS LAST, psa.created_at DESC NULLS LAST
+        LIMIT 1;
+      `, [activeShift, patientId || null, deviceId || null]).catch(() => ({ rows: [] }));
+
+      if (shiftRes.rows.length > 0) {
+        targetPhone = normalizePhoneToE164(shiftRes.rows[0].phone_number);
+        if (targetPhone) phoneSource = 'shift_nurse';
+      }
+    }
+
+    //    (c) Enfermero de cabecera (patients.assigned_nurse_id -> users.phone_number)
+    if (!targetPhone) {
+      targetPhone = normalizePhoneToE164(primaryNursePhone);
+      if (targetPhone) phoneSource = 'assigned_nurse';
+    }
+
+    //    (d) Contacto de emergencia del paciente (patients.contact_phone)
+    if (!targetPhone) {
+      targetPhone = normalizePhoneToE164(emergencyContactPhone);
+      if (targetPhone) phoneSource = 'contact_phone';
+    }
+
+    if (!targetPhone) {
+      console.warn(`[SNS SMS] Omitido: sin teléfono destino válido E.164 | Paciente: ${resolvedName} | Folio: ${folio}`);
+      return { sent: false, phone: null, messageId: null, reason: 'NO_VALID_PHONE' };
+    }
+
+    const roomPart = resolvedRoom ? ` (${resolvedRoom})` : '';
+    const folioPart = folio ? ` [${folio}]` : '';
+    const smsBody = `HealthNet ALERTA CRITICA${folioPart}: ${title} - ${resolvedName}${roomPart}. ${message}`.slice(0, 300);
+
+    const smsRes = await withTimeout(
+      snsClient.send(new PublishCommand({
+        PhoneNumber: targetPhone,
+        Message: smsBody,
+        MessageAttributes: {
+          'AWS.SNS.SMS.SMSType': {
+            DataType: 'String',
+            StringValue: 'Transactional',
+          },
+        },
+      })),
+      4000,
+      'SNS Publish SMS timeout'
+    );
+
+    const messageId = smsRes?.MessageId || null;
+    console.log(`[SNS SMS] Enviado a ${targetPhone} (fuente: ${phoneSource}) | Folio: ${folio} | MessageId: ${messageId}`);
+    return { sent: true, phone: targetPhone, source: phoneSource, messageId };
+  } catch (smsErr) {
+    const errMsg = smsErr?.message || String(smsErr);
+    console.warn(`[SNS SMS] Error/Timeout enviando alerta | Folio: ${folio}: ${errMsg}`);
+    return { sent: false, phone: null, messageId: null, error: errMsg };
+  }
+}
+
+/**
  * Procesa evento de emergencia / botón físico PBS-33B desde IoT Core o API
  */
 async function processEmergencyEvent(db, payload) {
@@ -899,6 +1066,21 @@ async function processEmergencyEvent(db, payload) {
 
   const ticketRecord = insTicket.rows[0] || null;
 
+  // Enviar SMS transaccional de emergencia vía AWS SNS (protegido con timeout de 4s)
+  const smsResult = await sendCriticalAlertSms(db, {
+    patientId: patientUuid,
+    deviceId: cleanDeviceId,
+    folio,
+    alertType: 'EMERGENCY_BUTTON',
+    severity: 'CRITICA',
+    title: alertTitle,
+    message: alertMsg,
+    patientName,
+    roomNumber,
+    shiftType: currentShift,
+    recipientPhone: payload.recipientPhone || payload.phoneNumber || null,
+  });
+
   return {
     success: true,
     folio,
@@ -914,6 +1096,7 @@ async function processEmergencyEvent(db, payload) {
     isUnassigned,
     alert: alertRecord,
     ticket: ticketRecord,
+    sms: smsResult,
     message: `Alerta de emergencia generada con éxito (Folio: ${folio}).`,
   };
 }
@@ -1175,6 +1358,21 @@ async function processTelemetryEvent(db, payload) {
               pat.assigned_nurse_name || null,
               !pat.assigned_nurse_id,
             ]).catch(() => { });
+
+            if (cand.severity === 'CRITICA') {
+              await sendCriticalAlertSms(db, {
+                patientId: resolvedPatientId,
+                deviceId: cleanDeviceId,
+                folio,
+                alertType: cand.type,
+                severity: cand.severity,
+                title: cand.title,
+                message: cand.message,
+                patientName: pat.full_name || 'Paciente',
+                roomNumber: pat.room_number || '',
+                shiftType: currentShift,
+              });
+            }
           }
         }
       }
@@ -1300,10 +1498,15 @@ exports.handler = async (event) => {
     // 1. RUTAS DE PACIENTES (/patients)
     // =========================================================================
     if (rootResource === 'patients') {
-      if (paramId && subAction === 'archive' && (method === 'PUT' || method === 'POST')) {
-        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id || paramId);
+      if (paramId && subAction === 'archive' && (method === 'PUT' || method === 'POST' || method === 'PATCH')) {
+        const archiveFallbackName = (body.patientName || body.fullName || body.name || '').toString().trim() || null;
+        const archiveDevId = (body.deviceId || body.device_id || '').toString().trim() || null;
+        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id, archiveFallbackName);
         if (!resolvedId) {
-          resolvedId = await resolvePatientUuid(db, paramId);
+          resolvedId = await resolvePatientUuid(db, paramId, archiveFallbackName);
+        }
+        if (!resolvedId && archiveDevId) {
+          resolvedId = await resolvePatientUuid(db, archiveDevId, archiveFallbackName);
         }
         if (!resolvedId) {
           return response(404, { message: `No se encontró paciente asociado a ${paramId}.` });
@@ -1336,10 +1539,22 @@ exports.handler = async (event) => {
         });
       }
 
-      if (paramId && subAction === 'unarchive' && (method === 'PUT' || method === 'POST')) {
-        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id || paramId);
+      if (paramId && subAction === 'unarchive' && (method === 'PUT' || method === 'POST' || method === 'PATCH')) {
+        const unarchFallbackName = (body.patientName || body.fullName || body.name || '').toString().trim() || null;
+        const unarchDevId = (body.deviceId || body.device_id || '').toString().trim() || null;
+        let resolvedId = await resolvePatientUuid(db, body.patientId || body.id);
         if (!resolvedId) {
           resolvedId = await resolvePatientUuid(db, paramId);
+        }
+        if (!resolvedId && unarchDevId) {
+          resolvedId = await resolvePatientUuid(db, unarchDevId);
+        }
+        if (!resolvedId && unarchFallbackName) {
+          const pArch = await db.query(
+            'SELECT id FROM patients WHERE LOWER(full_name) = LOWER($1::text) ORDER BY updated_at DESC LIMIT 1;',
+            [unarchFallbackName]
+          ).catch(() => ({ rows: [] }));
+          if (pArch.rows.length > 0) resolvedId = pArch.rows[0].id;
         }
         if (!resolvedId) {
           return response(404, { message: `No se encontró paciente asociado a ${paramId}.` });
@@ -1747,10 +1962,12 @@ exports.handler = async (event) => {
         });
 
         // Sincronizar creación de ticket operativo
+        let tckPatientName = body.patientName || 'Paciente';
+        let tckRoomNumber = body.roomNumber || 'Sin hab.';
         try {
           const patInfo = await db.query('SELECT full_name, room_number, floor FROM patients WHERE id = $1;', [resolvedPatientId]);
-          const tckPatientName = patInfo.rows[0]?.full_name || 'Paciente';
-          const tckRoomNumber = patInfo.rows[0]?.room_number || 'Sin hab.';
+          tckPatientName = patInfo.rows[0]?.full_name || tckPatientName;
+          tckRoomNumber = patInfo.rows[0]?.room_number || tckRoomNumber;
           const tckFloor = body.floor || patInfo.rows[0]?.floor || 'Piso 1';
           const tckNurseName = body.assignedNurseName || body.assignedTo || null;
           const tckUnassigned = !tckNurseId;
@@ -1791,7 +2008,23 @@ exports.handler = async (event) => {
           console.warn('[POST /alerts] Warning sincronizando ticket:', tckErr.message);
         }
 
-        return response(201, createdAlert || { folio, status: 'PENDIENTE' });
+        // Enviar SMS vía AWS SNS si la alerta es crítica (CRITICA / CRITICAL / EMERGENCY_BUTTON)
+        const smsResult = await sendCriticalAlertSms(db, {
+          patientId: resolvedPatientId,
+          deviceId: tckDeviceId,
+          folio,
+          alertType,
+          severity,
+          title: body.title || 'Alerta Crítica',
+          message: body.message || body.description || 'Parámetro crítico detectado.',
+          patientName: tckPatientName,
+          roomNumber: tckRoomNumber,
+          shiftType: tckShift,
+          recipientPhone: body.recipientPhone || body.phoneNumber || null,
+        });
+
+        const alertResponse = createdAlert ? { ...createdAlert, sms: smsResult } : { folio, status: 'PENDIENTE', sms: smsResult };
+        return response(201, alertResponse);
       }
 
       if ((method === 'PUT' || method === 'PATCH') && paramId) {
