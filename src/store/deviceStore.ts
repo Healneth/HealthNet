@@ -1287,6 +1287,9 @@ export const useDeviceStore = create<DeviceStore>((set) => ({
         temperature: normalizedData.temperature,
         timestamp: normalizedData.timestamp,
         isSimulated: Boolean(normalizedData.isSimulated),
+        fallDetected: Boolean(normalizedData.fallDetected),
+        batteryLevel: normalizedData.batteryLevel,
+        accelerometer: normalizedData.accelerometer,
       }).catch(err => console.warn('[Store] Medición clínica guardada localmente (esperando reconexión RDS):', err))
 
       const history = [

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { parseISO, addDays, format } from 'date-fns'
 import { formatToE164 } from '../utils/phoneValidator'
-import { getSystemUsers, saveSystemUsers, updateSystemUserStatus } from '../services/auth'
+import { getSystemUsers, saveSystemUsers, syncSystemUsersFromApi, updateSystemUserStatus } from '../services/auth'
 import { patientsService } from '../services/patients'
 import { logAuditEvent } from '../utils/auditLogger'
 import { useAuth } from '../hooks/useAuth'
@@ -36,6 +36,7 @@ import {
 } from '../services/shiftService'
 import {
   getAllPatientShiftAssignments,
+  fetchPatientAssignmentsFromApi,
   getNursePatientAssignments,
   getPatientCoverage,
   assignPatientToNurseShift,
@@ -168,6 +169,28 @@ export default function UsersManagementPage() {
     setShiftConfigs(getShiftConfigs())
     setShiftAssignments(getShiftAssignments())
     setPatientAssignments(getAllPatientShiftAssignments())
+
+    let mounted = true
+    syncSystemUsersFromApi().then(remoteUsers => {
+      if (mounted && remoteUsers.length > 0) {
+        setUsers(remoteUsers)
+      }
+    }).catch(() => {})
+
+    fetchPatientAssignmentsFromApi().then(remoteAssignments => {
+      if (mounted && remoteAssignments.length > 0) {
+        setPatientAssignments(remoteAssignments)
+      }
+    }).catch(() => {})
+
+    const onUsersSynced = () => {
+      if (mounted) setUsers(getSystemUsers())
+    }
+    window.addEventListener('healthnet:users-synced', onUsersSynced)
+    return () => {
+      mounted = false
+      window.removeEventListener('healthnet:users-synced', onUsersSynced)
+    }
   }, [])
 
   // Lista de enfermeros activos registrados
@@ -761,6 +784,12 @@ export default function UsersManagementPage() {
       })
       setUsers(updated)
       saveSystemUsers(updated)
+      patientsService.updateUser(editingUser.id, {
+        fullName: fullName.trim(),
+        phoneNumber: finalPhone,
+        role,
+        defaultShift: role === 'nurse' ? defaultShift : undefined,
+      }).catch(() => {})
       setSuccessMsg(`Usuario ${fullName} actualizado correctamente (${phoneValidation.formattedDisplay}).`)
     } else {
       if (users.some(u => u.email.toLowerCase() === email.trim().toLowerCase())) {

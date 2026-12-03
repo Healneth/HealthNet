@@ -190,6 +190,26 @@ export function saveSystemUsers(users: SystemUser[]) {
   }
 }
 
+/**
+ * Sincroniza el catálogo de usuarios directamente desde AWS RDS (GET /users)
+ * y actualiza la caché local para que todos los módulos reflejen los registros reales de PostgreSQL.
+ */
+export async function syncSystemUsersFromApi(): Promise<SystemUser[]> {
+  try {
+    const remoteUsers = await patientsService.getUsers()
+    if (remoteUsers.length > 0) {
+      saveSystemUsers(remoteUsers)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('healthnet:users-synced', { detail: remoteUsers }))
+      }
+      return remoteUsers
+    }
+  } catch (err) {
+    console.warn('[Auth] Error sincronizando usuarios desde AWS RDS:', err)
+  }
+  return getSystemUsers()
+}
+
 let _currentUser: AuthUser | null = (() => {
   try {
     const saved = localStorage.getItem(LOCAL_STORAGE_AUTH_KEY)

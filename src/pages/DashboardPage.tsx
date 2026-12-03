@@ -708,8 +708,17 @@ export default function DashboardPage() {
   const [isExportingPdf, setIsExportingPdf] = useState(false)
   const reportRef = useRef<HTMLDivElement>(null)
 
-  // Usuarios y Turnos
-  const systemUsers = useMemo(() => getSystemUsers(), [])
+  // Usuarios y Turnos (sincronizados con AWS RDS)
+  const [usersVersion, setUsersVersion] = useState(0)
+  useEffect(() => {
+    const onSynced = () => setUsersVersion(v => v + 1)
+    window.addEventListener('healthnet:users-synced', onSynced)
+    return () => window.removeEventListener('healthnet:users-synced', onSynced)
+  }, [])
+  const systemUsers = useMemo(() => {
+    void usersVersion
+    return getSystemUsers()
+  }, [usersVersion])
   const shiftConfigs = useMemo(() => getShiftConfigs(), [])
   const shiftAssignments = useMemo(() => getShiftAssignments(), [])
   const patientShiftAssignments = useMemo(() => getAllPatientShiftAssignments(), [])

@@ -112,10 +112,17 @@ export default function AlertsPage() {
   const [transferTargetShift, setTransferTargetShift] = useState<ShiftType>('vespertino')
   const [transferReason, setTransferReason] = useState('')
 
-  // Lista de enfermeros activos del sistema para transferencias y filtros
-  const availableNurses = useMemo(() => {
-    return getSystemUsers().filter(u => u.role === 'nurse' && u.isActive)
+  // Lista de enfermeros activos del sistema para transferencias y filtros (sincronizada con RDS)
+  const [usersVersion, setUsersVersion] = useState(0)
+  useEffect(() => {
+    const onSynced = () => setUsersVersion(v => v + 1)
+    window.addEventListener('healthnet:users-synced', onSynced)
+    return () => window.removeEventListener('healthnet:users-synced', onSynced)
   }, [])
+  const availableNurses = useMemo(() => {
+    void usersVersion
+    return getSystemUsers().filter(u => u.role === 'nurse' && u.isActive)
+  }, [usersVersion])
 
   // Lista de pacientes únicos detectados en alertas
   const uniquePatients = useMemo(() => {

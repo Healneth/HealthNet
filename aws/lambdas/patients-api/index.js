@@ -119,6 +119,14 @@ function parseSomatometry(val) {
   return Number.isFinite(num) && num >= 0 ? num : 0;
 }
 
+function parseAccelAxis(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return null;
+  const clamped = Math.max(-999.99, Math.min(999.99, num));
+  return Number(clamped.toFixed(2));
+}
+
 function response(statusCode, payload) {
   return {
     statusCode,
@@ -409,6 +417,11 @@ async function ensureSchemaCompatibility(db) {
       ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_criticality_check;
       ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_type_check;
 
+      -- Columnas de acelerómetro en clinical_measurements
+      ALTER TABLE clinical_measurements ADD COLUMN IF NOT EXISTS accel_x NUMERIC(5, 2);
+      ALTER TABLE clinical_measurements ADD COLUMN IF NOT EXISTS accel_y NUMERIC(5, 2);
+      ALTER TABLE clinical_measurements ADD COLUMN IF NOT EXISTS accel_z NUMERIC(5, 2);
+
       -- Columnas adicionales de ficha clínica en patients
       ALTER TABLE patients ADD COLUMN IF NOT EXISTS age VARCHAR(20);
       ALTER TABLE patients ADD COLUMN IF NOT EXISTS phone VARCHAR(30);
@@ -487,15 +500,20 @@ async function seedCognitoDefaults() {
 }
 
 /**
- * Resuelve el UUID del paciente dado cualquier identificador (UUID, deviceId o nombre).
+ * Resuelve el UUID real de un paciente existente en public.patients dado cualquier identificador
+ * (UUID verificado en BD, deviceId en bracelets o nombre). Evita violaciones de FK si llega un UUID local.
  */
 async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
   if (idOrDeviceId && isUuid(idOrDeviceId)) {
-    return idOrDeviceId.trim();
+    const cleanId = idOrDeviceId.trim();
+    const pExists = await db.query('SELECT id FROM patients WHERE id = $1 LIMIT 1;', [cleanId]).catch(() => ({ rows: [] }));
+    if (pExists.rows.length > 0) {
+      return pExists.rows[0].id;
+    }
   }
   if (idOrDeviceId) {
     const cleanDev = idOrDeviceId.toString().trim();
-    const bRes = await db.query('SELECT patient_id FROM bracelets WHERE LOWER(device_id) = LOWER($1) LIMIT 1;', [cleanDev]);
+    const bRes = await db.query('SELECT patient_id FROM bracelets WHERE LOWER(device_id) = LOWER($1) LIMIT 1;', [cleanDev]).catch(() => ({ rows: [] }));
     if (bRes.rows.length > 0 && bRes.rows[0].patient_id) {
       return bRes.rows[0].patient_id;
     }
@@ -504,7 +522,7 @@ async function resolvePatientUuid(db, idOrDeviceId, fallbackName = null) {
     const pRes = await db.query(
       'SELECT id FROM patients WHERE LOWER(full_name) = LOWER($1) AND COALESCE(is_archived, FALSE) = FALSE LIMIT 1;',
       [fallbackName.trim()]
-    );
+    ).catch(() => ({ rows: [] }));
     if (pRes.rows.length > 0 && pRes.rows[0].id) {
       return pRes.rows[0].id;
     }
@@ -1263,6 +1281,11 @@ async function processTelemetryEvent(db, payload) {
     ? Math.round(Number(rawBat))
     : 100;
 
+  const accelObj = (payload.accelerometer && typeof payload.accelerometer === 'object') ? payload.accelerometer : {};
+  const parsedAccelX = parseAccelAxis(accelObj.x ?? payload.accel_x ?? payload.accelX ?? payload.ax);
+  const parsedAccelY = parseAccelAxis(accelObj.y ?? payload.accel_y ?? payload.accelY ?? payload.ay);
+  const parsedAccelZ = parseAccelAxis(accelObj.z ?? payload.accel_z ?? payload.accelZ ?? payload.az);
+
   // Sanitizar timestamp (evita fechas de 1970 cuando el ESP32 no tiene NTP)
   let rawTs = payload.timestamp ? Number(payload.timestamp) : Date.now();
   if (isNaN(rawTs) || rawTs <= 0) rawTs = Date.now();
@@ -1287,8 +1310,9 @@ async function processTelemetryEvent(db, payload) {
         INSERT INTO clinical_measurements (
           patient_id, device_id, heart_rate, temperature,
           fall_detected, emergency_pressed, is_simulated, battery_level,
+          accel_x, accel_y, accel_z,
           measured_at, recorded_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
         RETURNING *;
       `, [
       resolvedPatientId,
@@ -1299,6 +1323,9 @@ async function processTelemetryEvent(db, payload) {
       emergencyPressed,
       isSimulated,
       parsedBat,
+      parsedAccelX,
+      parsedAccelY,
+      parsedAccelZ,
       measuredTime,
     ]);
 
@@ -1983,7 +2010,7 @@ exports.handler = async (event) => {
 
         let matchedExactPatient = Boolean(resolvedPatientId && isUuid(resolvedPatientId));
 
-        // Si es un dispositivo del simulador aún no guardado en RDS, usar el primer paciente solo como FK de respaldo
+        // Si es un dispositivo del simulador o nuevo aún no guardado en RDS, usar el primer paciente solo como FK de respaldo
         // SIN secuestrar el brazalete ni sobrescribir el nombre real del paciente enviado en el payload.
         if (!matchedExactPatient) {
           const firstPat = await db.query('SELECT id, full_name, room_number, floor FROM patients WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at ASC LIMIT 1;');
@@ -1997,6 +2024,15 @@ exports.handler = async (event) => {
               `, [cleanDev, resolvedPatientId]).catch(() => { });
             }
           }
+        }
+
+        // Asegurar que cleanDev exista en bracelets (sin robar patient_id) para que la FK alerts.device_id nunca falle
+        if (cleanDev) {
+          await db.query(`
+            INSERT INTO bracelets (device_id, patient_id, status)
+            VALUES ($1, NULL, 'DISPONIBLE')
+            ON CONFLICT (device_id) DO NOTHING;
+          `, [cleanDev]).catch(() => { });
         }
 
         if (!resolvedPatientId || !isUuid(resolvedPatientId)) {
@@ -2069,10 +2105,23 @@ exports.handler = async (event) => {
             }
           }
 
-          // Si tenemos UUID de enfermero pero falta el nombre, resolverlo desde users
-          if (tckNurseId && !tckNurseName) {
-            const uRes = await db.query('SELECT full_name FROM users WHERE id = $1 LIMIT 1;', [tckNurseId]).catch(() => ({ rows: [] }));
-            if (uRes.rows.length > 0) tckNurseName = uRes.rows[0].full_name;
+          // Validar que tckNurseId realmente exista en public.users (evita violación de FK en alerts/tickets para enfermeros nuevos)
+          if (tckNurseId) {
+            const uCheck = await db.query('SELECT id, full_name FROM users WHERE id = $1 LIMIT 1;', [tckNurseId]).catch(() => ({ rows: [] }));
+            if (uCheck.rows.length > 0) {
+              if (!tckNurseName) tckNurseName = uCheck.rows[0].full_name;
+            } else {
+              // Intentar empatar por nombre si el UUID local del navegador difiere del UUID en RDS
+              let matchedUser = null;
+              if (tckNurseName) {
+                const uByName = await db.query('SELECT id, full_name FROM users WHERE LOWER(full_name) = LOWER($1::text) LIMIT 1;', [tckNurseName]).catch(() => ({ rows: [] }));
+                if (uByName.rows.length > 0) matchedUser = uByName.rows[0];
+              }
+              tckNurseId = matchedUser ? matchedUser.id : null;
+            }
+          } else if (tckNurseName) {
+            const uByName = await db.query('SELECT id, full_name FROM users WHERE LOWER(full_name) = LOWER($1::text) LIMIT 1;', [tckNurseName]).catch(() => ({ rows: [] }));
+            if (uByName.rows.length > 0) tckNurseId = uByName.rows[0].id;
           }
         } catch (lookupErr) {
           console.warn('[POST /alerts] Warning resolviendo paciente/enfermero:', lookupErr.message);
@@ -2131,7 +2180,7 @@ exports.handler = async (event) => {
             ON CONFLICT (folio) DO NOTHING;
           `, [
             folio,
-            createdAlert ? createdAlert.id.toString() : folio,
+            (createdAlert && createdAlert.id) ? createdAlert.id.toString() : folio,
             body.origin || (isEmergencyType ? 'EMERGENCY_BUTTON' : 'SENSOR'),
             eventId,
             resolvedPatientId,
@@ -2149,7 +2198,9 @@ exports.handler = async (event) => {
             tckNurseId,
             tckNurseName,
             tckUnassigned,
-          ]).catch(() => { });
+          ]).catch((insTckErr) => {
+            console.warn('[POST /alerts] Error insertando ticket:', insTckErr.message);
+          });
         } catch (tckErr) {
           console.warn('[POST /alerts] Warning sincronizando ticket:', tckErr.message);
         }
@@ -2749,7 +2800,12 @@ exports.handler = async (event) => {
             cm.temperature AS temp,
             cm.is_simulated,
             cm.is_simulated AS "isSimulated",
+            cm.fall_detected,
+            cm.fall_detected AS "fallDetected",
             cm.battery_level,
+            cm.accel_x,
+            cm.accel_y,
+            cm.accel_z,
             cm.measured_at,
             cm.recorded_at,
             COALESCE(cm.measured_at, cm.recorded_at) AS timestamp,
@@ -2869,18 +2925,36 @@ exports.handler = async (event) => {
           return response(200, dupMeas.rows[0]);
         }
 
+        const bodyAccel = (body.accelerometer && typeof body.accelerometer === 'object') ? body.accelerometer : {};
+        const parsedAccelX = parseAccelAxis(bodyAccel.x ?? body.accel_x ?? body.accelX ?? body.ax);
+        const parsedAccelY = parseAccelAxis(bodyAccel.y ?? body.accel_y ?? body.accelY ?? body.ay);
+        const parsedAccelZ = parseAccelAxis(bodyAccel.z ?? body.accel_z ?? body.accelZ ?? body.az);
+        const parsedFall = Boolean(body.fallDetected ?? body.fall_detected ?? false);
+        const rawBodyBat = body.batteryLevel ?? body.battery_level ?? body.battery;
+        const parsedBodyBat = (rawBodyBat !== undefined && rawBodyBat !== null && rawBodyBat !== '' && Number.isFinite(Number(rawBodyBat)))
+          ? Math.round(Number(rawBodyBat))
+          : null;
+
         const values = [
           resolvedPatientId,
           cleanDevId,
           parsedHr,
           parsedTemp,
+          parsedFall,
           Boolean(body.isSimulated),
+          parsedBodyBat,
+          parsedAccelX,
+          parsedAccelY,
+          parsedAccelZ,
           measuredTime,
         ];
 
         const insRes = await db.query(`
-          INSERT INTO clinical_measurements (patient_id, device_id, heart_rate, temperature, is_simulated, measured_at, recorded_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $6)
+          INSERT INTO clinical_measurements (
+            patient_id, device_id, heart_rate, temperature, fall_detected, is_simulated, battery_level,
+            accel_x, accel_y, accel_z, measured_at, recorded_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
           RETURNING *;
         `, values);
 

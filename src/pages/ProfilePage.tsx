@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useDeviceStore } from '../store/deviceStore'
 import { useAuth } from '../hooks/useAuth'
-import { getSystemUsers } from '../services/auth'
+import { getSystemUsers, syncSystemUsersFromApi } from '../services/auth'
 import {
   User, Shield, AlertTriangle, Save, CheckCircle,
   Cpu, Wifi, Battery, Calendar, Bell, Sliders, Activity,
@@ -44,10 +44,25 @@ export default function ProfilePage() {
   const activePatients = useMemo(() => devices.filter(d => !d.isArchived && d.profile?.isArchived !== true), [devices])
   const archivedPatients = useMemo(() => devices.filter(d => d.isArchived || d.profile?.isArchived === true), [devices])
 
-  // Lista de enfermeros activos para asignación
-  const activeNurses = useMemo(() => {
-    return getSystemUsers().filter(u => u.role === 'nurse' && u.isActive)
+  // Lista de enfermeros activos para asignación (sincronizada con RDS)
+  const [systemUsersList, setSystemUsersList] = useState(() => getSystemUsers())
+  useEffect(() => {
+    let mounted = true
+    syncSystemUsersFromApi().then(list => {
+      if (mounted && list.length > 0) setSystemUsersList(list)
+    }).catch(() => {})
+    const onSynced = () => {
+      if (mounted) setSystemUsersList(getSystemUsers())
+    }
+    window.addEventListener('healthnet:users-synced', onSynced)
+    return () => {
+      mounted = false
+      window.removeEventListener('healthnet:users-synced', onSynced)
+    }
   }, [])
+  const activeNurses = useMemo(() => {
+    return systemUsersList.filter(u => u.role === 'nurse' && u.isActive)
+  }, [systemUsersList])
 
   // Modal de Confirmación para Archivar (Baja Asistencial)
   const [archiveModalTarget, setArchiveModalTarget] = useState<DeviceState | null>(null)

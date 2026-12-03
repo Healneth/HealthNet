@@ -4,7 +4,7 @@ import { AuthContext, useAuthState } from './hooks/useAuth'
 import ProtectedRoute from './components/ProtectedRoute'
 import Sidebar from './components/Sidebar'
 import { iotService } from './services/iot'
-import { getCredentials } from './services/auth'
+import { getCredentials, syncSystemUsersFromApi } from './services/auth'
 import { useDeviceStore } from './store/deviceStore'
 
 const LoginPage = lazy(() => import('./pages/LoginPage'))
@@ -87,8 +87,9 @@ export default function App() {
     }
 
     if (auth.user) {
-      // 1. Cargar catálogo de pacientes, alertas y mediciones recientes desde RDS
+      // 1. Cargar catálogo de pacientes, alertas, usuarios y mediciones recientes desde RDS
       loadPatientsFromDb()
+      syncSystemUsersFromApi()
 
       // 2. Conectar a AWS IoT Core (WebSocket MQTT) con proveedor de credenciales para renovación SigV4
       initIot()
@@ -100,10 +101,11 @@ export default function App() {
         }
       }, 4000)
 
-      // 4. Sincronización de alertas, tickets y pacientes cada 30s
+      // 4. Sincronización de alertas, tickets, usuarios y pacientes cada 30s
       catalogTimer = setInterval(() => {
         if (active && !document.hidden) {
           loadPatientsFromDb()
+          syncSystemUsersFromApi()
         }
       }, 30000)
 

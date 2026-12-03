@@ -1,6 +1,6 @@
 import { AWS_CONFIG, isApiConfigured } from '../config/aws'
 import { getActiveNurseForPatientShift } from './patientAssignmentService'
-import type { UserProfile, AlertConfig, Alert } from '../types'
+import type { UserProfile, AlertConfig, Alert, SystemUser, UserRole, ShiftType } from '../types'
 
 let storeGetter: (() => any) | null = null
 export function setDeviceStoreRef(getter: () => any) {
@@ -745,6 +745,79 @@ class PatientsService {
   }
 
   /**
+   * Obtiene el catálogo completo de usuarios registrados en AWS RDS (public.users)
+   */
+  async getUsers(): Promise<SystemUser[]> {
+    if (!isApiConfigured()) return []
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/users`, {
+        method: 'GET',
+        headers: getAuthHeaders(),
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`)
+      }
+      const json = await response.json()
+      const rows = Array.isArray(json) ? json : (json.data || json.items || [])
+      return rows
+        .filter((u: any) => u && u.email)
+        .map((u: any): SystemUser => {
+          const rawRole = String(u.role_id || u.role || 'nurse').toLowerCase()
+          const role: UserRole = (rawRole === 'admin' || rawRole === 'doctor' || rawRole === 'nurse') ? rawRole : 'nurse'
+          const rawShift = String(u.default_shift || u.defaultShift || '').toLowerCase()
+          const defaultShift: ShiftType | undefined = (rawShift === 'matutino' || rawShift === 'vespertino' || rawShift === 'nocturno')
+            ? (rawShift as ShiftType)
+            : (role === 'nurse' ? 'matutino' : undefined)
+          return {
+            id: String(u.id),
+            email: String(u.email).trim().toLowerCase(),
+            fullName: String(u.full_name || u.fullName || u.email),
+            role,
+            phoneNumber: String(u.phone_number || u.phoneNumber || '—'),
+            defaultShift,
+            isActive: u.is_active !== false && u.isActive !== false,
+            createdAt: u.created_at || u.createdAt || new Date().toISOString(),
+            suspendedAt: u.suspended_at || u.suspendedAt || undefined,
+            suspendedBy: u.suspended_by || u.suspendedBy || undefined,
+            suspendedReason: u.suspended_reason || u.suspendedReason || undefined,
+          }
+        })
+    } catch (err) {
+      console.warn('[PatientsService] Error obteniendo usuarios desde RDS:', err)
+      return []
+    }
+  }
+
+  /**
+   * Actualiza datos de un usuario existente en AWS RDS (PUT /users/:id)
+   */
+  async updateUser(userId: string, data: {
+    fullName?: string
+    phoneNumber?: string
+    role?: string
+    defaultShift?: string
+  }): Promise<void> {
+    if (!isApiConfigured()) return
+    try {
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/users/${encodeURIComponent(userId)}`, {
+        method: 'PUT',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(data),
+      })
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}))
+        throw new Error(errJson.message || `HTTP error! status: ${response.status}`)
+      }
+    } catch (err) {
+      console.warn(`[PatientsService] Error actualizando usuario ${userId} en RDS:`, err)
+    }
+  }
+
+  /**
    * Actualiza el estado de una cuenta de usuario (suspensión / reactivación)
    */
   async updateUserStatus(userId: string, isActive: boolean, reason?: string, suspendedBy?: string): Promise<void> {
@@ -945,7 +1018,15 @@ class PatientsService {
    */
   async saveMeasurement(
     deviceId: string,
-    telemetry: { heartRate: number; temperature: number; timestamp?: number; isSimulated?: boolean }
+    telemetry: {
+      heartRate: number
+      temperature: number
+      timestamp?: number
+      isSimulated?: boolean
+      fallDetected?: boolean
+      batteryLevel?: number
+      accelerometer?: { x: number; y: number; z: number }
+    }
   ): Promise<void> {
     if (!isApiConfigured()) return
     try {
@@ -961,6 +1042,12 @@ class PatientsService {
           temperature: telemetry.temperature,
           timestamp: telemetry.timestamp || Date.now(),
           isSimulated: Boolean(telemetry.isSimulated),
+          fallDetected: Boolean(telemetry.fallDetected),
+          batteryLevel: telemetry.batteryLevel,
+          accelerometer: telemetry.accelerometer,
+          accel_x: telemetry.accelerometer?.x,
+          accel_y: telemetry.accelerometer?.y,
+          accel_z: telemetry.accelerometer?.z,
         }),
       })
     } catch (err) {
