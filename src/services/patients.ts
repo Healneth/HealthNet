@@ -1154,6 +1154,144 @@ class PatientsService {
       console.warn(`[PatientsService] Error transfiriendo ticket ${ticketIdentifier}:`, err)
     }
   }
+
+  /**
+   * Obtiene métricas agregadas y series temporales reales del Dashboard desde Aurora RDS
+   * filtradas por periodo (day, week, month, year, custom) y comparativa vs periodo anterior.
+   */
+  async getDashboardMetrics(params: {
+    period: 'day' | 'week' | 'month' | 'year' | 'custom'
+    start: Date
+    end: Date
+    prevStart: Date
+    prevEnd: Date
+  }): Promise<DashboardMetricsResponse | null> {
+    if (!isApiConfigured()) return null
+    try {
+      const qs = new URLSearchParams({
+        period: params.period,
+        start: params.start.toISOString(),
+        end: params.end.toISOString(),
+        prevStart: params.prevStart.toISOString(),
+        prevEnd: params.prevEnd.toISOString(),
+      })
+      const response = await fetch(`${AWS_CONFIG.apiEndpoint}/dashboard/metrics?${qs.toString()}`, {
+        method: 'GET',
+        headers: getAuthHeaders(),
+      })
+      if (!response.ok) return null
+      const data = await response.json()
+      return data as DashboardMetricsResponse
+    } catch (err) {
+      console.warn('[PatientsService] Error consultando GET /dashboard/metrics:', err)
+      return null
+    }
+  }
+}
+
+export interface DashboardPeriodSummary {
+  totalAlerts: number
+  pendingAlerts: number
+  resolvedAlerts: number
+  evaluatedAlerts: number
+  criticalAlerts: number
+  criticalTimely: number
+  slaMetCount: number
+  slaDelayedCount: number
+  slaCompliance: number | null
+  avgResponseMin: number | null
+  avgResolutionMin: number | null
+  fallsTotal: number
+  fallsConfirmed: number
+  fallsPending: number
+  fallRate: number | null
+  criticalCarePct: number | null
+  monitoredPatients: number
+  outOfRangePatients: number
+  monitoringCoveragePct: number | null
+  outOfRangePct: number | null
+  timelyFollowupPct: number | null
+  severity: {
+    critica: number
+    alta: number
+    media: number
+    baja: number
+  }
+}
+
+export interface DashboardPhysioPoint {
+  time: string
+  bucket?: string
+  sampleCount?: number
+  bpmMin: number
+  bpmMean: number
+  bpmMax: number
+  tempMin: number
+  tempMean: number
+  tempMax: number
+}
+
+export interface DashboardMetricsResponse {
+  activePatients: number
+  pendingAlerts: number
+  openTickets: number
+  assignedBracelets: number
+  period?: string
+  granularity?: 'hour' | 'day' | 'week' | 'month'
+  current?: DashboardPeriodSummary
+  previous?: DashboardPeriodSummary
+  adminTrend?: Array<{
+    label: string
+    bucket?: string
+    totalAlerts: number
+    sla: number
+    respuesta: number
+    tiempoResolucionMin: number
+    tasaCaidasPct: number
+    fallsTotal: number
+    fallsConfirmed: number
+    metaSla: number
+    metaRespuesta: number
+  }>
+  alertsByHourSlot?: Array<{
+    franja: string
+    alertasSignos: number
+    caidas: number
+    solicitudesBoton: number
+  }>
+  physiologicalSeries?: DashboardPhysioPoint[]
+  clinicalStability?: Array<{
+    hora: string
+    bucket?: string
+    pacientesEstables: number
+    fueraDeRango: number
+    totalMonitoreados: number
+  }>
+  nurseWorkload?: Array<{
+    id: string
+    name: string
+    email: string
+    shift: string
+    alertsAssigned: number
+    alertsResolved: number
+    resolutionRate: number
+    avgResponseMin: number
+  }>
+  recentAlerts?: Array<{
+    folio: string
+    patientName: string
+    roomNumber: string
+    alertType: string
+    title: string
+    criticality: string
+    status: string
+    assignedNurseName: string
+    createdAt: string
+    acknowledgedAt?: string | null
+    resolvedAt?: string | null
+    responseMin: number | null
+    resolutionMin: number | null
+  }>
 }
 
 export const patientsService = new PatientsService()
